@@ -1,4 +1,5 @@
 build/
+build_track2/
 models/
 *.log
 .DS_Store
