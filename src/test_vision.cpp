@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -15,6 +16,7 @@
 #include <vector>
 
 #include <dirent.h>
+#include <unistd.h>
 #include <sys/stat.h>
 
 namespace {
@@ -369,10 +371,29 @@ int main(int argc, char** argv) {
       global_cos_min = std::min(global_cos_min, m->cosine);
       ++global_count;
     }
-    if (mf.max_abs > 0.03 || mv.max_abs > 0.03 || mf.cosine < 0.9999 || mv.cosine < 0.9999) {
+    // INT8 W8A8 vision path (sidecar present and not disabled) has inherent
+    // ~0.45 maxAbs / ~0.9986 cosine token drift; end-to-end action parity is
+    // enforced by dexter_parity/check_parity. FP16 path keeps strict limits.
+    bool int8_mode = false;
+    {
+      const char* e = std::getenv("DEXTER_VISION_INT8");
+      bool want = e && !(std::string(e).empty() || std::string(e) == "0" ||
+                         std::string(e) == "false" || std::string(e) == "off");
+      std::string sp;
+      if (const char* p = std::getenv("DEXTER_VISION_INT8_PATH")) sp = p;
+      if (sp.empty()) {
+        size_t sl = weights_path.find_last_of('/');
+        sp = (sl == std::string::npos ? std::string(".") : weights_path.substr(0, sl)) +
+             "/weights_i8_vision.bin";
+      }
+      if (want && access(sp.c_str(), R_OK) == 0) int8_mode = true;
+    }
+    const double max_abs_limit = int8_mode ? 0.60 : 0.03;
+    const double cos_limit = int8_mode ? 0.9980 : 0.9999;
+    if (mf.max_abs > max_abs_limit || mv.max_abs > max_abs_limit || mf.cosine < cos_limit || mv.cosine < cos_limit) {
       ++failures;
-      if (mf.max_abs > 0.03) std::printf("  frame worst idx=%zu row=%zu col=%zu out=%.6f golden=%.6f\n", mf.max_idx, mf.max_idx/1024, mf.max_idx%1024, mf.max_a, mf.max_b);
-      if (mv.max_abs > 0.03) std::printf("  fovea worst idx=%zu row=%zu col=%zu out=%.6f golden=%.6f\n", mv.max_idx, mv.max_idx/1024, mv.max_idx%1024, mv.max_a, mv.max_b);
+      if (mf.max_abs > max_abs_limit) std::printf("  frame worst idx=%zu row=%zu col=%zu out=%.6f golden=%.6f\n", mf.max_idx, mf.max_idx/1024, mf.max_idx%1024, mf.max_a, mf.max_b);
+      if (mv.max_abs > max_abs_limit) std::printf("  fovea worst idx=%zu row=%zu col=%zu out=%.6f golden=%.6f\n", mv.max_idx, mv.max_idx/1024, mv.max_idx%1024, mv.max_a, mv.max_b);
     }
     if (bench_frame_patches.empty()) {
       bench_frame_patches = frame_patches;

@@ -606,13 +606,16 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
   //   DEXTER_LANG_INT8_PATH (default: <weights_bin_dir>/weights_i8_lang.bin)
   //   DEXTER_LANG_INT8_SKIP (alias DEXTER_LANG_INT8_KEEP_FP16): comma list to
   //     keep FP16, tokens: all|<op>|layerN|layerN.<op>|gdn|attn|mlp
-  bool want_int8 = true;
+  // Strict parity gate: W8A8 language INT8 is opt-in only (default FP16).
+  // Combined W8A8 passes 19/19 fixtures but flips near-tie soft-argmax
+  // candidates on the recorded WS trace; see .research/DEAD_ENDS.md.
+  bool want_int8 = false;
   const char* e_int8 = std::getenv("DEXTER_LANG_INT8");
   if (e_int8) {
     std::string v(e_int8);
     std::transform(v.begin(), v.end(), v.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (v == "0" || v == "false" || v == "off" || v == "no") want_int8 = false;
+    want_int8 = !(v.empty() || v == "0" || v == "false" || v == "off" || v == "no");
   }
   std::string sidecar_path;
   if (const char* p = std::getenv("DEXTER_LANG_INT8_PATH")) sidecar_path = p;

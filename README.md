@@ -31,3 +31,26 @@ All GPU runs must be wrapped with `python3 scripts/gpu_lock.py -- <cmd>` (flock
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j8
 ```
+
+## Running / parity toggles (Phase 2 final)
+
+Default build is parity-clean optimized FP16 (prep 1.49 ms, ViT 41.7 ms, language 82.4 ms,
+heads 1.6 ms; server step p50 ~127.4 ms, peak RSS ~3.43 GB):
+
+```
+DEXTER_SERVER_URL=ws://127.0.0.1:8765/ws ./build/dexter-server \
+  --host 127.0.0.1 --port 8765 --weights-dir models/dexter-1-0.8b --keep-running
+```
+
+W8A8 INT8 MPP engines are implemented and opt-in only (strict parity gate: they pass 19/19
+golden fixtures but flip near-tie pointer candidates on the recorded WS trace; see
+`.research/DEAD_ENDS.md`). Sidecars are generated with `scripts/convert_int8_lang.py` and
+`scripts/convert_int8_vision.py`; enable with `DEXTER_LANG_INT8=1 DEXTER_VISION_INT8=1`.
+
+Verification:
+- `python3 scripts/check_parity.py --binary build/dexter_parity`
+- `python3 scripts/replay_ws_trace.py --server-cmd "<server cmd with {port}>"`
+- `python3 scripts/run_e2e_client.py --server-cmd "<server cmd with {port}>"`
+- `python3 scripts/run_500_steps.py --server-cmd "<server cmd with {port}>" --steps 500`
+- `bash scripts/validate_shaders.sh` (MTL_SHADER_VALIDATION=1)
+- `python3 scripts/phase2_gate.py --workdir . --candidate-cmd "<server cmd>" --steps 500`

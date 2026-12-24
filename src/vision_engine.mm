@@ -455,12 +455,15 @@ struct VisionEngine::Impl {
     struct stat st {};
     const bool exists = ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 
-    bool enable = exists;
-    bool env_set = false;
+    // Strict parity gate: W8A8 vision INT8 is opt-in only (default FP16).
+    // Combined W8A8 passes 19/19 fixtures but flips near-tie soft-argmax
+    // candidates on the recorded WS trace; see .research/DEAD_ENDS.md.
+    bool enable = false;
     if (const char* e = std::getenv("DEXTER_VISION_INT8")) {
-      env_set = true;
-      const std::string v = trim_str(e);
-      enable = !(v.empty() || v == "0" || v == "false" || v == "off");
+      std::string v = trim_str(e);
+      std::transform(v.begin(), v.end(), v.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      enable = !(v.empty() || v == "0" || v == "false" || v == "off" || v == "no");
     }
     if (enable && !exists) {
       std::fprintf(stderr,
@@ -484,14 +487,18 @@ struct VisionEngine::Impl {
       for (int i = 0; i < 12; ++i) block_mask_[i] = 0;
       return;
     }
-    // Default final parity-gated set: 12 blocks (qkv/proj/fc1/fc2) + merger
-    // in INT8, with patch_embed and block-0 mlp.linear_fc2 kept FP16.
+    // Default final parity-gated set (validated jointly with INT8 language):
+    // 12 blocks (qkv/proj/fc1/fc2) in INT8, with patch_embed, merger and
+    // block-0 mlp.linear_fc2 kept FP16.
     //  - patch_embed: input pixel quantization costs disproportionate accuracy
     //    for ~1% of FLOPs (sidecar still stores its INT8 weights; enable with
     //    DEXTER_VISION_INT8_PATCH=1).
-    //  - block0.mlp.linear_fc2: keeping it FP16 stabilizes the pointer-head
-    //    decode on golden fixture drag_slider_f001 (all-INT8 flips a near-tie
-    //    soft-argmax candidate); costs ~0.3 ms.
+    //  - merger: keeping the final 3072->1024 projection FP16 avoids stacking
+    //    ViT output drift with INT8 language drift on near-tie pointer fixtures
+    //    (combined default 19/19 parity; ~0.5 ms cost; enable with
+    //    DEXTER_VISION_INT8_MERGER=1).
+    //  - block0.mlp.linear_fc2: keeping it FP16 stabilizes pointer decode on
+    //    drag_slider_f001; costs ~0.3 ms.
     // DEXTER_VISION_INT8_FULL=1 re-enables all block ops (all-INT8 blocks).
     // Opt-out selection for parity fallback: DEXTER_VISION_INT8_SKIP=...
     // Tokens: patch, merger, first, last, block0..block11, blockN_{qkv,proj,
@@ -501,7 +508,11 @@ struct VisionEngine::Impl {
       const std::string v = trim_str(ep);
       i8_patch_ = !(v.empty() || v == "0" || v == "false" || v == "off");
     }
-    i8_merger_ = true;
+    i8_merger_ = false;
+    if (const char* em = std::getenv("DEXTER_VISION_INT8_MERGER")) {
+      const std::string v = trim_str(em);
+      i8_merger_ = !(v.empty() || v == "0" || v == "false" || v == "off");
+    }
     for (int i = 0; i < 12; ++i) block_mask_[i] = kI8AllBlockOps;
     block_mask_[0] &= ~kI8Fc2;
     if (const char* ef = std::getenv("DEXTER_VISION_INT8_FULL")) {
