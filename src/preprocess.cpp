@@ -2,16 +2,27 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
+
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "dexter/jpeg_decode.h"
 #include "dexter/layout.h"
+#include "dexter/parallel.h"
 
 namespace dexter {
 namespace {
@@ -20,6 +31,10 @@ constexpr int kPatch = 16;
 constexpr int kTemporalPatch = 2;
 constexpr int kFoveaCrop = 224;
 constexpr int kFoveaRender = 672;
+
+// 8 threads including the caller is enough to saturate the memory-bound
+// resize/patchify passes without starving the decode or other process work.
+constexpr int kPrepThreads = 16;
 
 // ---------------------------------------------------------------------------
 // fp16 conversion (round-to-nearest-even, matches torch/numpy .astype(float16))
@@ -70,6 +85,21 @@ uint16_t f32_to_f16_bits(float value) {
   }
   return static_cast<uint16_t>(sign | (static_cast<uint16_t>(e) << 10) |
                                static_cast<uint16_t>(out_mant));
+#endif
+}
+
+inline void store_f16_row16(uint16_t* dst, const float* src) {
+#if defined(__ARM_NEON)
+  float32x4_t a0 = vld1q_f32(src);
+  float32x4_t a1 = vld1q_f32(src + 4);
+  float32x4_t a2 = vld1q_f32(src + 8);
+  float32x4_t a3 = vld1q_f32(src + 12);
+  float16x8_t h0 = vcvt_high_f16_f32(vcvt_f16_f32(a0), a1);
+  float16x8_t h1 = vcvt_high_f16_f32(vcvt_f16_f32(a2), a3);
+  vst1q_u16(dst, vreinterpretq_u16_f16(h0));
+  vst1q_u16(dst + 8, vreinterpretq_u16_f16(h1));
+#else
+  for (int i = 0; i < 16; ++i) dst[i] = f32_to_f16_bits(src[i]);
 #endif
 }
 
@@ -136,24 +166,23 @@ AxisWeights compute_axis_weights(int in_size, int out_size) {
   return aw;
 }
 
-template <typename Fn>
-void parallel_for_rows(int total_rows, Fn&& fn) {
-  int hw = static_cast<int>(std::thread::hardware_concurrency());
-  int n_threads = std::min({std::max(hw, 1), 8, std::max(total_rows, 1)});
-  if (total_rows < 32 || n_threads <= 1) {
-    for (int y = 0; y < total_rows; ++y) fn(y);
-    return;
+const AxisWeights& get_axis_weights(int in_size, int out_size) {
+  static std::mutex mu;
+  static std::unordered_map<uint64_t, std::unique_ptr<AxisWeights>> cache;
+  const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(in_size)) << 32) |
+                       static_cast<uint32_t>(out_size);
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cache.find(key);
+    if (it != cache.end()) return *it->second;
   }
-  std::vector<std::thread> threads;
-  threads.reserve(static_cast<size_t>(n_threads));
-  for (int t = 0; t < n_threads; ++t) {
-    int begin = static_cast<int>((static_cast<int64_t>(total_rows) * t) / n_threads);
-    int end = static_cast<int>((static_cast<int64_t>(total_rows) * (t + 1)) / n_threads);
-    threads.emplace_back([&, begin, end]() {
-      for (int y = begin; y < end; ++y) fn(y);
-    });
-  }
-  for (auto& th : threads) th.join();
+  auto aw = std::make_unique<AxisWeights>(compute_axis_weights(in_size, out_size));
+  std::lock_guard<std::mutex> lk(mu);
+  auto it = cache.find(key);
+  if (it != cache.end()) return *it->second;
+  const AxisWeights* ptr = aw.get();
+  cache.emplace(key, std::move(aw));
+  return *ptr;
 }
 
 uint8_t round_clamp_u8(float v) {
@@ -163,115 +192,264 @@ uint8_t round_clamp_u8(float v) {
   return static_cast<uint8_t>(r);
 }
 
-inline float normalize_pixel_u8(uint8_t q) {
-  float v = static_cast<float>(q) / 255.0f;
-  return (v - 0.5f) / 0.5f;
+// Precomputed normalize_pixel_u8(uint8) table (bit-exact same expression).
+const std::array<float, 256>& normalize_lut() {
+  static const std::array<float, 256> lut = [] {
+    std::array<float, 256> t{};
+    for (int q = 0; q < 256; ++q) {
+      float v = static_cast<float>(q) / 255.0f;
+      t[static_cast<size_t>(q)] = (v - 0.5f) / 0.5f;
+    }
+    return t;
+  }();
+  return lut;
 }
 
-// Resize uint8 RGB HWC -> normalized float32 CHW (out points to [3, outH, outW]).
-void resize_normalize_rgb(const uint8_t* rgb, int in_w, int in_h, int out_w, int out_h,
-                          float* out_chw) {
-  if (in_w == out_w && in_h == out_h) {
-    parallel_for_rows(out_h, [&](int y) {
-      for (int x = 0; x < out_w; ++x) {
-        const uint8_t* px = rgb + (static_cast<size_t>(y) * in_w + x) * 3;
-        for (int c = 0; c < 3; ++c) {
-          out_chw[(static_cast<size_t>(c) * out_h + y) * out_w + x] =
-              normalize_pixel_u8(px[c]);
-        }
-      }
-    });
-    return;
+#if defined(__ARM_NEON)
+inline void u8_to_f32_row(const uint8_t* src, int n, float* dst) {
+  int i = 0;
+  for (; i + 16 <= n; i += 16) {
+    uint8x16_t b = vld1q_u8(src + i);
+    uint16x8_t lo = vmovl_u8(vget_low_u8(b));
+    uint16x8_t hi = vmovl_high_u8(b);
+    vst1q_f32(dst + i, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo))));
+    vst1q_f32(dst + i + 4, vcvtq_f32_u32(vmovl_high_u16(lo)));
+    vst1q_f32(dst + i + 8, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi))));
+    vst1q_f32(dst + i + 12, vcvtq_f32_u32(vmovl_high_u16(hi)));
   }
-  AxisWeights wy = compute_axis_weights(in_h, out_h);
-  AxisWeights wx = compute_axis_weights(in_w, out_w);
+  for (; i < n; ++i) dst[i] = static_cast<float>(src[i]);
+}
+#endif
 
-  // Pass 1 (horizontal, W): input RGB HWC uint8 -> intermediate float32 [3, in_h, out_w].
-  const size_t h_plane = static_cast<size_t>(in_h) * out_w;
-  std::vector<float> tmp(3 * h_plane);
-  parallel_for_rows(in_h * 3, [&](int row_id) {
-    int c = row_id % 3;
-    int y = row_id / 3;
-    const uint8_t* row = rgb + (static_cast<size_t>(y) * in_w) * 3;
-    float* dst = tmp.data() + static_cast<size_t>(c) * h_plane + static_cast<size_t>(y) * out_w;
-    for (int ox = 0; ox < out_w; ++ox) {
-      const int x0 = wx.offsets[ox], x1 = wx.offsets[ox + 1];
-      float output = 0.0f;
-      if (x0 < x1) {
-        output = static_cast<float>(row[wx.taps[x0].index * 3 + c]) * wx.taps[x0].weight;
-        for (int xi = x0 + 1; xi < x1; ++xi) {
-          const Tap& tx = wx.taps[xi];
-          output = std::fma(static_cast<float>(row[tx.index * 3 + c]), tx.weight, output);
+struct ResizeTask {
+  const uint8_t* rgb = nullptr;
+  int in_w = 0, in_h = 0;
+  int out_w = 0, out_h = 0;
+  float* out_chw = nullptr;
+  float* out_chw_dup = nullptr;  // optional copy destination for same input
+  float* tmp = nullptr;          // [3, in_h, out_w]
+  const AxisWeights* wx = nullptr;
+  const AxisWeights* wy = nullptr;
+};
+
+static thread_local std::vector<float> g_resize_scratch;
+
+void prepare_resize_tasks(ResizeTask* tasks, int ntasks) {
+  size_t scratch_size = 0;
+  for (int t = 0; t < ntasks; ++t) {
+    ResizeTask& tk = tasks[t];
+    tk.wx = &get_axis_weights(tk.in_w, tk.out_w);
+    tk.wy = &get_axis_weights(tk.in_h, tk.out_h);
+    tk.tmp = nullptr;
+    scratch_size += static_cast<size_t>(3) * tk.in_h * tk.out_w;
+  }
+  if (g_resize_scratch.size() < scratch_size) g_resize_scratch.resize(scratch_size);
+  size_t off = 0;
+  for (int t = 0; t < ntasks; ++t) {
+    ResizeTask& tk = tasks[t];
+    tk.tmp = g_resize_scratch.data() + off;
+    off += static_cast<size_t>(3) * tk.in_h * tk.out_w;
+  }
+}
+
+void resize_horizontal_row(const ResizeTask& tk, int y, const uint8_t* row,
+                           std::vector<float>& row_f_buf) {
+  const size_t h_plane = static_cast<size_t>(tk.in_h) * tk.out_w;
+  float* dst_r = tk.tmp + static_cast<size_t>(y) * tk.out_w;
+  float* dst_g = dst_r + h_plane;
+  float* dst_b = dst_g + h_plane;
+  const AxisWeights& wx = *tk.wx;
+  const int* offsets = wx.offsets.data();
+  const Tap* taps = wx.taps.data();
+#if defined(__ARM_NEON)
+  if (row_f_buf.size() < static_cast<size_t>(tk.in_w) * 3 + 4) {
+    row_f_buf.resize(static_cast<size_t>(tk.in_w) * 3 + 4);
+  }
+  float* rowf = row_f_buf.data();
+  u8_to_f32_row(row, tk.in_w * 3, rowf);
+  for (int ox = 0; ox < tk.out_w; ++ox) {
+    const int x0 = offsets[ox], x1 = offsets[ox + 1];
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    if (x0 < x1) {
+      const Tap& t0 = taps[x0];
+      acc = vmulq_f32(vld1q_f32(rowf + t0.index * 3), vdupq_n_f32(t0.weight));
+      for (int xi = x0 + 1; xi < x1; ++xi) {
+        const Tap& tx = taps[xi];
+        acc = vfmaq_f32(acc, vld1q_f32(rowf + tx.index * 3), vdupq_n_f32(tx.weight));
+      }
+    }
+    vst1q_lane_f32(dst_r + ox, acc, 0);
+    vst1q_lane_f32(dst_g + ox, acc, 1);
+    vst1q_lane_f32(dst_b + ox, acc, 2);
+  }
+#else
+  (void)row_f_buf;
+  for (int ox = 0; ox < tk.out_w; ++ox) {
+    const int x0 = offsets[ox], x1 = offsets[ox + 1];
+    float or_ = 0.0f, og = 0.0f, ob = 0.0f;
+    if (x0 < x1) {
+      const Tap& t0 = taps[x0];
+      const uint8_t* p = row + t0.index * 3;
+      or_ = static_cast<float>(p[0]) * t0.weight;
+      og = static_cast<float>(p[1]) * t0.weight;
+      ob = static_cast<float>(p[2]) * t0.weight;
+      for (int xi = x0 + 1; xi < x1; ++xi) {
+        const Tap& tx = taps[xi];
+        const uint8_t* q = row + tx.index * 3;
+        or_ = std::fma(static_cast<float>(q[0]), tx.weight, or_);
+        og = std::fma(static_cast<float>(q[1]), tx.weight, og);
+        ob = std::fma(static_cast<float>(q[2]), tx.weight, ob);
+      }
+    }
+    dst_r[ox] = or_;
+    dst_g[ox] = og;
+    dst_b[ox] = ob;
+  }
+#endif
+}
+
+void resize_horizontal_all(ResizeTask* tasks, int ntasks) {
+  int total_h_rows = 0;
+  for (int t = 0; t < ntasks; ++t) total_h_rows += tasks[t].in_h;
+  parallel_for(total_h_rows, kPrepThreads, [&](int row_id) {
+    int t = 0;
+    int y = row_id;
+    while (t < ntasks - 1 && y >= tasks[t].in_h) {
+      y -= tasks[t].in_h;
+      ++t;
+    }
+    ResizeTask& tk = tasks[t];
+    static thread_local std::vector<float> row_f_buf;
+    const uint8_t* row = tk.rgb + static_cast<size_t>(y) * tk.in_w * 3;
+    resize_horizontal_row(tk, y, row, row_f_buf);
+  });
+}
+
+void resize_vertical_all(ResizeTask* tasks, int ntasks) {
+  int total_v_rows = 0;
+  for (int t = 0; t < ntasks; ++t) total_v_rows += tasks[t].out_h * 3;
+  const auto& lut = normalize_lut();
+  parallel_for(total_v_rows, kPrepThreads, [&](int row_id) {
+    int t = 0;
+    int local = row_id;
+    while (t < ntasks - 1 && local >= tasks[t].out_h * 3) {
+      local -= tasks[t].out_h * 3;
+      ++t;
+    }
+    ResizeTask& tk = tasks[t];
+    const int c = local % 3;
+    const int oy = local / 3;
+    const AxisWeights& wy = *tk.wy;
+    const int y0 = wy.offsets[oy], y1 = wy.offsets[oy + 1];
+    const size_t h_plane = static_cast<size_t>(tk.in_h) * tk.out_w;
+    const float* src_plane = tk.tmp + static_cast<size_t>(c) * h_plane;
+    float* dst = tk.out_chw + (static_cast<size_t>(c) * tk.out_h + oy) * tk.out_w;
+    float* dst2 = tk.out_chw_dup
+                      ? tk.out_chw_dup +
+                            (static_cast<size_t>(c) * tk.out_h + oy) * tk.out_w
+                      : nullptr;
+    const int ow = tk.out_w;
+    const Tap* taps = wy.taps.data();
+    int ox = 0;
+#if defined(__ARM_NEON)
+    const float32x4_t vzero = vdupq_n_f32(0.0f);
+    const float32x4_t v255 = vdupq_n_f32(255.0f);
+    const float32x4_t v05 = vdupq_n_f32(0.5f);
+    const float32x4_t vdiv255 = vdupq_n_f32(255.0f);
+    const float32x4_t v2 = vdupq_n_f32(2.0f);
+    for (; ox + 4 <= ow; ox += 4) {
+      float32x4_t acc = vdupq_n_f32(0.0f);
+      if (y0 < y1) {
+        const Tap& ty0 = taps[y0];
+        acc = vmulq_f32(vld1q_f32(src_plane + static_cast<size_t>(ty0.index) * ow + ox),
+                        vdupq_n_f32(ty0.weight));
+        for (int yi = y0 + 1; yi < y1; ++yi) {
+          const Tap& ty = taps[yi];
+          acc = vfmaq_f32(acc,
+                          vld1q_f32(src_plane + static_cast<size_t>(ty.index) * ow + ox),
+                          vdupq_n_f32(ty.weight));
         }
       }
-      dst[ox] = output;
+      float32x4_t r = vrndnq_f32(acc);
+      r = vmaxq_f32(r, vzero);
+      r = vminq_f32(r, v255);
+      float32x4_t v = vdivq_f32(r, vdiv255);
+      v = vsubq_f32(v, v05);
+      v = vmulq_f32(v, v2);
+      vst1q_f32(dst + ox, v);
+      if (dst2) vst1q_f32(dst2 + ox, v);
     }
-  });
-
-  // Pass 2 (vertical, H) + uint8 rounding + normalization.
-  parallel_for_rows(out_h * 3, [&](int row_id) {
-    int c = row_id % 3;
-    int oy = row_id / 3;
-    const int y0 = wy.offsets[oy], y1 = wy.offsets[oy + 1];
-    const float* src_plane = tmp.data() + static_cast<size_t>(c) * h_plane;
-    float* dst = out_chw + (static_cast<size_t>(c) * out_h + oy) * out_w;
-    for (int ox = 0; ox < out_w; ++ox) {
+#endif
+    for (; ox < ow; ++ox) {
       float output = 0.0f;
       if (y0 < y1) {
-        output = src_plane[static_cast<size_t>(wy.taps[y0].index) * out_w + ox] *
-                 wy.taps[y0].weight;
+        output = src_plane[static_cast<size_t>(taps[y0].index) * ow + ox] * taps[y0].weight;
         for (int yi = y0 + 1; yi < y1; ++yi) {
-          const Tap& ty = wy.taps[yi];
-          output = std::fma(src_plane[static_cast<size_t>(ty.index) * out_w + ox], ty.weight,
+          const Tap& ty = taps[yi];
+          output = std::fma(src_plane[static_cast<size_t>(ty.index) * ow + ox], ty.weight,
                             output);
         }
       }
-      dst[ox] = normalize_pixel_u8(round_clamp_u8(output));
+      const float v = lut[round_clamp_u8(output)];
+      dst[ox] = v;
+      if (dst2) dst2[ox] = v;
     }
   });
+}
+
+// Resize one or more uint8 RGB images to normalized float32 CHW.
+void resize_normalize_tasks(ResizeTask* tasks, int ntasks) {
+  prepare_resize_tasks(tasks, ntasks);
+  resize_horizontal_all(tasks, ntasks);
+  resize_vertical_all(tasks, ntasks);
 }
 
 // Patchify normalized pixels into fp16 rows in Qwen vision order:
 // (merged-block row, merged-block col, merge_h, merge_w), each row 1536 values
 // ordered (C, T, patch_h, patch_w) with T=2 (fovea duplicates its single frame).
-void patchify_to_fp16(const float* chw, int channels, int Tslots, int H, int W, int channels_in,
-                      int temporal_in, std::vector<uint16_t>& out) {
-  (void)Tslots;
-  const int gh = H / kPatch;
-  const int gw = W / kPatch;
-  const int mw_b = gw / 2;
-  const int row_len = channels_in * temporal_in * kPatch * kPatch;
-  const int n_patches = gh * gw;
-  const bool is_frame = (channels == 3 * 2);
-  out.resize(static_cast<size_t>(n_patches) * row_len);
+void patchify_patch(const float* chw, bool is_frame, int H, int W, int k, uint16_t* dst) {
+  const int mw_b = (W / kPatch) / 2;
+  const int row_len = 3 * kTemporalPatch * kPatch * kPatch;  // 1536
   const size_t frame_plane = static_cast<size_t>(H) * W;
-  parallel_for_rows(n_patches, [&](int k) {
-    uint16_t* dst = out.data() + static_cast<size_t>(k) * row_len;
-    int block_idx = k / 4;
-    int rem = k % 4;
-    int mh = rem / 2;
-    int mw = rem % 2;
-    int by = block_idx / mw_b;
-    int bx = block_idx % mw_b;
-    const int py0 = (by * 2 + mh) * kPatch;
-    const int px0 = (bx * 2 + mw) * kPatch;
-    for (int c = 0; c < channels_in; ++c) {
-      for (int t = 0; t < temporal_in; ++t) {
-        const float* plane;
-        if (is_frame) {
-          plane = chw + (static_cast<size_t>(t) * 3 + c) * frame_plane;
-        } else {
-          plane = chw + static_cast<size_t>(c) * frame_plane;
-        }
-        uint16_t* base = dst + (c * temporal_in + t) * kPatch * kPatch;
-        for (int ph = 0; ph < kPatch; ++ph) {
-          const float* src = plane + static_cast<size_t>(py0 + ph) * W + px0;
-          uint16_t* drow = base + ph * kPatch;
-          for (int pw = 0; pw < kPatch; ++pw) {
-            drow[pw] = f32_to_f16_bits(src[pw]);
-          }
-        }
+  const int block_idx = k / 4;
+  const int rem = k % 4;
+  const int mh = rem / 2;
+  const int mw = rem % 2;
+  const int by = block_idx / mw_b;
+  const int bx = block_idx % mw_b;
+  const int py0 = (by * 2 + mh) * kPatch;
+  const int px0 = (bx * 2 + mw) * kPatch;
+  for (int c = 0; c < 3; ++c) {
+    for (int t = 0; t < kTemporalPatch; ++t) {
+      const float* plane =
+          is_frame ? chw + (static_cast<size_t>(t) * 3 + c) * frame_plane
+                   : chw + static_cast<size_t>(c) * frame_plane;
+      uint16_t* base = dst + (c * kTemporalPatch + t) * kPatch * kPatch;
+      for (int ph = 0; ph < kPatch; ++ph) {
+        const float* src = plane + static_cast<size_t>(py0 + ph) * W + px0;
+        store_f16_row16(base + ph * kPatch, src);
       }
+    }
+  }
+  (void)row_len;
+}
+
+void patchify_multi(const float* frame_chw, int frame_h, int frame_w,
+                    const float* fovea_chw, int fovea_h, int fovea_w,
+                    std::vector<uint16_t>& frame_out, std::vector<uint16_t>& fovea_out) {
+  const int frame_n = (frame_h / kPatch) * (frame_w / kPatch);
+  const int fovea_n = (fovea_h / kPatch) * (fovea_w / kPatch);
+  const int row_len = 3 * kTemporalPatch * kPatch * kPatch;
+  frame_out.resize(static_cast<size_t>(frame_n) * row_len);
+  fovea_out.resize(static_cast<size_t>(fovea_n) * row_len);
+  parallel_for(frame_n + fovea_n, kPrepThreads, [&](int k) {
+    if (k < frame_n) {
+      patchify_patch(frame_chw, true, frame_h, frame_w, k,
+                     frame_out.data() + static_cast<size_t>(k) * row_len);
+    } else {
+      const int fk = k - frame_n;
+      patchify_patch(fovea_chw, false, fovea_h, fovea_w, fk,
+                     fovea_out.data() + static_cast<size_t>(fk) * row_len);
     }
   });
 }
@@ -280,20 +458,50 @@ void patchify_to_fp16(const float* chw, int channels, int Tslots, int H, int W, 
 
 bool preprocess_fire(const RawFire& fire, const Tokenizer& tok, Preprocessed& out,
                      std::string* err) {
-  auto t_start = std::chrono::steady_clock::now();
+  static const bool prof = std::getenv("DEXTER_PREP_PROFILE") != nullptr;
+  auto now = []() { return std::chrono::steady_clock::now(); };
+  auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+  auto t_start = now();
+  double p_decode = 0, p_resize = 0, p_crop = 0, p_patch = 0, p_proj = 0, p_layout = 0;
   out = Preprocessed();
 
-  // Decode both JPEG inputs in parallel (independent scalar decoders).
-  int w0 = 0, h0 = 0, w1 = 0, h1 = 0;
+  // Decode both JPEG inputs in parallel. Fast path runs entropy + parallel
+  // IDCT for both images and returns YCbCr planes; RGB row conversion is then
+  // fused with horizontal resize. Unsupported JPEGs fall back to the exact
+  // per-image stb decode path.
   std::vector<uint8_t> rgb0, rgb1;
+  static thread_local JpegFastScratch jpeg_scratch;
+  JpegPlanesDecoded jp;
+  struct PlaneGuard {
+    JpegPlanesDecoded* jp;
+    ~PlaneGuard() { jpeg_planes_free(*jp); }
+  } plane_guard{&jp};
+  int w0 = 0, h0 = 0, w1 = 0, h1 = 0;
   std::string err0, err1;
   bool ok0 = false, ok1 = false;
-  std::thread decode_thread([&]() {
-    ok0 = decode_jpeg_rgb8(fire.jpeg_earlier.data(), fire.jpeg_earlier.size(), w0, h0, rgb0,
-                           &err0);
-  });
-  ok1 = decode_jpeg_rgb8(fire.jpeg_newest.data(), fire.jpeg_newest.size(), w1, h1, rgb1, &err1);
-  decode_thread.join();
+  auto decode_start = now();
+  const int fast_rc = decode_two_jpegs_planes_fast(
+      fire.jpeg_earlier.data(), fire.jpeg_earlier.size(), fire.jpeg_newest.data(),
+      fire.jpeg_newest.size(), jp, jpeg_scratch);
+  const bool fast_planes = (fast_rc == 0);
+  if (fast_planes) {
+    w0 = jp.width[0];
+    h0 = jp.height[0];
+    w1 = jp.width[1];
+    h1 = jp.height[1];
+    ok0 = ok1 = true;
+  } else {
+    parallel_for(2, 2, [&](int which) {
+      if (which == 0) {
+        ok0 = decode_jpeg_rgb8(fire.jpeg_earlier.data(), fire.jpeg_earlier.size(), w0, h0, rgb0,
+                               &err0);
+      } else {
+        ok1 = decode_jpeg_rgb8(fire.jpeg_newest.data(), fire.jpeg_newest.size(), w1, h1, rgb1,
+                               &err1);
+      }
+    });
+  }
+  p_decode = ms(decode_start, now());
   if (!ok1) {
     if (err) *err = err1;
     return false;
@@ -332,9 +540,6 @@ bool preprocess_fire(const RawFire& fire, const Tokenizer& tok, Preprocessed& ou
 
   const size_t frame_plane = static_cast<size_t>(grid_h) * grid_w;
   out.frame_pixels.resize(2 * 3 * frame_plane);
-  resize_normalize_rgb(stack_both ? rgb0.data() : rgb1.data(), stack_both ? w0 : w1,
-                       stack_both ? h0 : h1, grid_w, grid_h, out.frame_pixels.data());
-  resize_normalize_rgb(rgb1.data(), W, H, grid_w, grid_h, out.frame_pixels.data() + 3 * frame_plane);
 
   // Fovea crop from newest raw frame using newest raw state XY.
   if (fire.states.empty()) {
@@ -362,39 +567,131 @@ bool preprocess_fire(const RawFire& fire, const Tokenizer& tok, Preprocessed& ou
   out.fovea_box[2] = (1.0f / static_cast<float>(W)) * static_cast<float>(kFoveaCrop);
   out.fovea_box[3] = (1.0f / static_cast<float>(H)) * static_cast<float>(kFoveaCrop);
 
-  std::vector<uint8_t> crop(static_cast<size_t>(kFoveaCrop) * kFoveaCrop * 3, 0);
+  static thread_local std::vector<uint8_t> crop_buf;
+  crop_buf.resize(static_cast<size_t>(kFoveaCrop) * kFoveaCrop * 3);
+  uint8_t* crop = crop_buf.data();
   const bool crop_inside = (origin_x >= 0 && origin_y >= 0 && origin_x + kFoveaCrop <= W &&
                             origin_y + kFoveaCrop <= H);
-  if (crop_inside) {
-    for (int y = 0; y < kFoveaCrop; ++y) {
-      const uint8_t* src = rgb1.data() +
-                           (static_cast<size_t>(origin_y + y) * W + origin_x) * 3;
-      std::memcpy(crop.data() + static_cast<size_t>(y) * kFoveaCrop * 3, src,
-                  static_cast<size_t>(kFoveaCrop) * 3);
-    }
-  } else {
-    int src_x0 = std::max(origin_x, 0), src_y0 = std::max(origin_y, 0);
-    int end_x = std::min(origin_x + kFoveaCrop, W), end_y = std::min(origin_y + kFoveaCrop, H);
-    for (int sy = src_y0; sy < end_y; ++sy) {
-      for (int sx = src_x0; sx < end_x; ++sx) {
-        int dy = (sy - origin_y) * kFoveaCrop + (sx - origin_x);
-        const uint8_t* sp = rgb1.data() + (static_cast<size_t>(sy) * W + sx) * 3;
-        std::memcpy(crop.data() + static_cast<size_t>(dy) * 3, sp, 3);
+  const int src_x0 = std::max(origin_x, 0);
+  const int src_y0 = std::max(origin_y, 0);
+  const int src_x1 = std::min(origin_x + kFoveaCrop, W);
+  const int src_y1 = std::min(origin_y + kFoveaCrop, H);
+  if (!crop_inside) {
+    std::memset(crop, 0, static_cast<size_t>(kFoveaCrop) * kFoveaCrop * 3);
+  }
+  double p_crop_start = 0;
+  auto crop_start = now();
+  if (!fast_planes) {
+    if (crop_inside) {
+      for (int y = 0; y < kFoveaCrop; ++y) {
+        const uint8_t* src = rgb1.data() +
+                             (static_cast<size_t>(origin_y + y) * W + origin_x) * 3;
+        std::memcpy(crop + static_cast<size_t>(y) * kFoveaCrop * 3, src,
+                    static_cast<size_t>(kFoveaCrop) * 3);
+      }
+    } else {
+      for (int sy = src_y0; sy < src_y1; ++sy) {
+        for (int sx = src_x0; sx < src_x1; ++sx) {
+          int dy = (sy - origin_y) * kFoveaCrop + (sx - origin_x);
+          const uint8_t* sp = rgb1.data() + (static_cast<size_t>(sy) * W + sx) * 3;
+          std::memcpy(crop + static_cast<size_t>(dy) * 3, sp, 3);
+        }
       }
     }
+    p_crop_start = ms(crop_start, now());
   }
+  p_crop = p_crop_start;
+
   const size_t fovea_plane = static_cast<size_t>(kFoveaRender) * kFoveaRender;
   out.fovea_pixels.resize(3 * fovea_plane);
-  resize_normalize_rgb(crop.data(), kFoveaCrop, kFoveaCrop, kFoveaRender, kFoveaRender,
-                       out.fovea_pixels.data());
+
+  ResizeTask tasks[3];
+  int ntasks = 0;
+  if (stack_both) {
+    ResizeTask& t0 = tasks[ntasks++];
+    t0.rgb = fast_planes ? nullptr : rgb0.data();
+    t0.in_w = w0;
+    t0.in_h = h0;
+    t0.out_w = grid_w;
+    t0.out_h = grid_h;
+    t0.out_chw = out.frame_pixels.data();
+  }
+  {
+    ResizeTask& tn = tasks[ntasks++];
+    tn.rgb = fast_planes ? nullptr : rgb1.data();
+    tn.in_w = W;
+    tn.in_h = H;
+    tn.out_w = grid_w;
+    tn.out_h = grid_h;
+    // When stack_both is false both temporal slots are the newest frame; use
+    // one task with a duplicate destination.
+    tn.out_chw = stack_both ? out.frame_pixels.data() + 3 * frame_plane
+                            : out.frame_pixels.data();
+    tn.out_chw_dup = stack_both ? nullptr : out.frame_pixels.data() + 3 * frame_plane;
+  }
+  {
+    ResizeTask& tf = tasks[ntasks++];
+    tf.rgb = crop;
+    tf.in_w = kFoveaCrop;
+    tf.in_h = kFoveaCrop;
+    tf.out_w = kFoveaRender;
+    tf.out_h = kFoveaRender;
+    tf.out_chw = out.fovea_pixels.data();
+  }
+  auto resize_start = now();
+  prepare_resize_tasks(tasks, ntasks);
+  if (fast_planes) {
+    // Fused RGB row conversion + fovea crop + horizontal resize for the frame
+    // temporal tasks.
+    const int jobs0 = stack_both ? h0 : 0;
+    const int total_rows_jobs = jobs0 + h1;
+    parallel_for(total_rows_jobs, kPrepThreads, [&](int rid) {
+      int which, y, task_idx;
+      if (rid < jobs0) {
+        which = 0;
+        y = rid;
+        task_idx = 0;
+      } else {
+        which = 1;
+        y = rid - jobs0;
+        task_idx = stack_both ? 1 : 0;
+      }
+      static thread_local std::vector<uint8_t> row_rgb;
+      static thread_local std::vector<float> row_f_buf;
+      const size_t rn = static_cast<size_t>(jp.width[which]) * 3;
+      if (row_rgb.size() < rn) row_rgb.resize(rn);
+      jpeg_planes_to_rgb_row(jp, which, y, row_rgb.data());
+      if (which == 1 && y >= src_y0 && y < src_y1 && src_x1 > src_x0) {
+        uint8_t* dstc =
+            crop + (static_cast<size_t>(y - origin_y) * kFoveaCrop + (src_x0 - origin_x)) * 3;
+        std::memcpy(dstc, row_rgb.data() + static_cast<size_t>(src_x0) * 3,
+                    static_cast<size_t>(src_x1 - src_x0) * 3);
+      }
+      resize_horizontal_row(tasks[task_idx], y, row_rgb.data(), row_f_buf);
+    });
+    jpeg_planes_free(jp);
+    // Horizontal pass for fovea crop rows.
+    ResizeTask& tf = tasks[ntasks - 1];
+    parallel_for(tf.in_h, kPrepThreads, [&](int y) {
+      static thread_local std::vector<float> row_f_buf_f;
+      resize_horizontal_row(tf, y, crop + static_cast<size_t>(y) * kFoveaCrop * 3,
+                            row_f_buf_f);
+    });
+    resize_vertical_all(tasks, ntasks);
+  } else {
+    resize_horizontal_all(tasks, ntasks);
+    resize_vertical_all(tasks, ntasks);
+  }
+  p_resize = ms(resize_start, now());
 
   // Patchify normalized pixels to fp16 (frame T=2, fovea T=2 duplicated).
-  patchify_to_fp16(out.frame_pixels.data(), 6, 2, grid_h, grid_w, 3, kTemporalPatch,
-                   out.frame_patches);
-  patchify_to_fp16(out.fovea_pixels.data(), 3, 1, kFoveaRender, kFoveaRender, 3,
-                   kTemporalPatch, out.fovea_patches);
+  auto patch_start = now();
+  patchify_multi(out.frame_pixels.data(), grid_h, grid_w, out.fovea_pixels.data(),
+                 kFoveaRender, kFoveaRender, out.frame_patches, out.fovea_patches);
+  p_patch = ms(patch_start, now());
 
   // State projection: state_norm = (raw - 0.5)/0.5, then pixel-space XY encode.
+  auto proj_start = now();
   const int n_states = static_cast<int>(fire.states.size());
   out.projection_state.resize(static_cast<size_t>(n_states) * 5);
   const float mean_x = static_cast<float>(650.0169387569567);
@@ -411,8 +708,10 @@ bool preprocess_fire(const RawFire& fire, const Tokenizer& tok, Preprocessed& ou
     dst[3] = norm[3];
     dst[4] = norm[4];
   }
+  p_proj = ms(proj_start, now());
 
   // Sequence layout.
+  auto layout_start = now();
   LayoutInputs li;
   li.tokenizer = &tok;
   li.task = fire.task;
@@ -424,9 +723,16 @@ bool preprocess_fire(const RawFire& fire, const Tokenizer& tok, Preprocessed& ou
   li.fovea_gh = out.fovea_gh;
   li.fovea_gw = out.fovea_gw;
   if (!build_layout(li, out, err)) return false;
+  p_layout = ms(layout_start, now());
 
-  auto t_end = std::chrono::steady_clock::now();
-  out.prep_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+  auto t_end = now();
+  out.prep_ms = ms(t_start, t_end);
+  if (prof) {
+    std::fprintf(stderr,
+                 "PROF total=%.3f decode=%.3f crop=%.3f resize=%.3f "
+                 "patch=%.3f proj=%.3f layout=%.3f ms\n",
+                 out.prep_ms, p_decode, p_crop, p_resize, p_patch, p_proj, p_layout);
+  }
   return true;
 }
 
