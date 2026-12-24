@@ -1,0 +1,1139 @@
+// Track 3: native Metal 4.1 Qwen3.5-0.8B prefill backbone + FP32 action/status heads.
+#include "dexter/text_engine.h"
+
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <Accelerate/Accelerate.h>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <cstdio>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "text_backbone_metal.inc"
+
+namespace dexter {
+namespace {
+
+constexpr int kHidden = 1024;
+constexpr int kLayers = 24;
+constexpr int kGdnHeads = 16;
+constexpr int kGdnDim = 128;
+constexpr int kGdnQkv = 6144;
+constexpr int kMlp = 3584;
+constexpr int kAttnHeads = 8;
+constexpr int kKvHeads = 2;
+constexpr int kHeadDim = 256;
+constexpr int kRotaryDim = 64;
+constexpr int kStateRows = 60;
+
+// Self-contained mmap loader for weights.bin. Note: the on-disk header stores
+// per-tensor offsets relative to the 64-byte-aligned data section; this loader
+// adds data_start (align64(header_end)), matching scripts/convert_dexter.py and
+// manifest.json.
+struct WTensor {
+  const void* data = nullptr;
+  bool is_fp32 = false;
+  std::vector<uint64_t> shape;
+  const float* f32() const { return static_cast<const float*>(data); }
+  const uint16_t* f16() const { return static_cast<const uint16_t*>(data); }
+};
+
+struct OwnWeights {
+  void* map = nullptr;
+  size_t size = 0;
+  std::unordered_map<std::string, WTensor> tensors;
+  ~OwnWeights() {
+    if (map) munmap(map, size);
+  }
+  bool load(const std::string& path, std::string* err);
+  const WTensor* find(const std::string& name) const {
+    auto it = tensors.find(name);
+    return it == tensors.end() ? nullptr : &it->second;
+  }
+};
+
+bool OwnWeights::load(const std::string& path, std::string* err) {
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    if (err) *err = "cannot open weights: " + path;
+    return false;
+  }
+  struct stat st {};
+  if (fstat(fd, &st) != 0 || st.st_size < 16) {
+    ::close(fd);
+    if (err) *err = "cannot stat weights: " + path;
+    return false;
+  }
+  size = static_cast<size_t>(st.st_size);
+  map = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+  ::close(fd);
+  if (map == MAP_FAILED) {
+    map = nullptr;
+    if (err) *err = "mmap failed: " + path;
+    return false;
+  }
+  const uint8_t* base = static_cast<const uint8_t*>(map);
+  if (std::memcmp(base, "DXT1WGT\0", 8) != 0) {
+    if (err) *err = "bad weights magic";
+    return false;
+  }
+  size_t pos = 8;
+  auto rd32 = [&](uint32_t& v) -> bool {
+    if (pos + 4 > size) return false;
+    std::memcpy(&v, base + pos, 4);
+    pos += 4;
+    return true;
+  };
+  auto rd64 = [&](uint64_t& v) -> bool {
+    if (pos + 8 > size) return false;
+    std::memcpy(&v, base + pos, 8);
+    pos += 8;
+    return true;
+  };
+  uint32_t version = 0, n = 0;
+  if (!rd32(version) || !rd32(n) || version != 1) {
+    if (err) *err = "bad weights version";
+    return false;
+  }
+  tensors.reserve(n);
+  std::vector<std::pair<std::string, std::pair<uint64_t, uint64_t>>> pending;
+  pending.reserve(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    uint32_t name_len = 0;
+    if (!rd32(name_len) || pos + name_len > size) {
+      if (err) *err = "truncated weights header";
+      return false;
+    }
+    std::string name(reinterpret_cast<const char*>(base + pos), name_len);
+    pos += name_len;
+    uint32_t ndim = 0;
+    if (!rd32(ndim) || ndim > 8) {
+      if (err) *err = "bad weights ndim";
+      return false;
+    }
+    WTensor t;
+    t.shape.resize(ndim);
+    for (uint32_t d = 0; d < ndim; ++d) {
+      if (!rd64(t.shape[d])) return false;
+    }
+    uint32_t dtype = 0;
+    uint64_t off = 0, nbytes = 0;
+    if (!rd32(dtype) || !rd64(off) || !rd64(nbytes)) {
+      if (err) *err = "truncated weights entry";
+      return false;
+    }
+    t.is_fp32 = (dtype == 0);
+    if (off + nbytes > size) {
+      if (err) *err = "weights entry out of range: " + name;
+      return false;
+    }
+    pending.push_back({name, {off, nbytes}});
+    tensors.emplace(std::move(name), std::move(t));
+  }
+  const size_t data_start = (pos + 63) & ~size_t(63);
+  for (const auto& pr : pending) {
+    const uint64_t off = pr.second.first, nbytes = pr.second.second;
+    if (data_start + off + nbytes > size) {
+      if (err) *err = "weights entry out of range: " + pr.first;
+      return false;
+    }
+    tensors[pr.first].data = base + data_start + off;
+  }
+  return true;
+}
+
+
+bool is_full_attention(int i) {
+  return (i % 4) == 3;
+}
+
+inline uint16_t f32_to_f16_bits(float v) {
+  __fp16 h = static_cast<__fp16>(v);
+  uint16_t u;
+  std::memcpy(&u, &h, sizeof(u));
+  return u;
+}
+inline float f16_bits_to_f32(uint16_t u) {
+  __fp16 h;
+  std::memcpy(&h, &u, sizeof(h));
+  return static_cast<float>(h);
+}
+
+std::string layername(int i, const char* suffix) {
+  return "model.vlm_with_expert.vlm.model.language_model.layers." + std::to_string(i) + "." + suffix;
+}
+
+std::string g_error_localized(NSError* e) {
+  if (!e) return {};
+  std::string s = e.localizedDescription ? e.localizedDescription.UTF8String : "unknown Metal error";
+  if (e.localizedFailureReason) {
+    s += ": ";
+    s += e.localizedFailureReason.UTF8String;
+  }
+  return s;
+}
+
+size_t tensor_bytes(const WTensor* t) {
+  size_t elems = 1;
+  for (auto d : t->shape) elems *= static_cast<size_t>(d);
+  return elems * (t->is_fp32 ? 4u : 2u);
+}
+
+id<MTLBuffer> make_buffer(id<MTLDevice> dev, const void* data, size_t bytes) {
+  if (bytes == 0) bytes = 16;
+  if (!data) {
+    return [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+  }
+  return [dev newBufferWithBytes:data length:bytes options:MTLResourceStorageModeShared];
+}
+
+id<MTLBuffer> weight_buffer(id<MTLDevice> dev, const WTensor* t, const char* name, std::string* err) {
+  if (!t) {
+    if (err) *err = std::string("missing tensor: ") + name;
+    return nil;
+  }
+  if (t->is_fp32) {
+    if (err) *err = std::string("expected fp16 tensor: ") + name;
+    return nil;
+  }
+  return make_buffer(dev, t->data, tensor_bytes(t));
+}
+
+// Per-layer weight buffers.
+struct LayerWeights {
+  bool full_attn = false;
+  id<MTLBuffer> in_norm = nil;
+  id<MTLBuffer> post_norm = nil;
+  id<MTLBuffer> gate_w = nil, up_w = nil, down_w = nil;
+  // GDN
+  id<MTLBuffer> in_qkv_w = nil, in_z_w = nil, in_b_w = nil, in_a_w = nil;
+  id<MTLBuffer> out_w = nil, conv_w = nil, gdn_norm = nil, A_log = nil, dt_bias = nil;
+  // FullAttention
+  id<MTLBuffer> q_w = nil, k_w = nil, v_w = nil, o_w = nil, q_norm = nil, k_norm = nil;
+};
+
+struct Scratch {
+  int cap = 0;
+  id<MTLBuffer> x = nil, h_norm = nil, mixed = nil, conv_qk = nil, conv_v = nil;
+  id<MTLBuffer> qf = nil, kf = nil, beta = nil, decay = nil, gdn_y = nil, z = nil, gated = nil;
+  id<MTLBuffer> attn_out = nil;
+  id<MTLBuffer> qg = nil, kproj = nil, vproj = nil, qn = nil, kn = nil, gate_sig = nil, attn_o = nil;
+  id<MTLBuffer> gate_buf = nil, up_buf = nil, mlp_out = nil, hidden_f32 = nil;
+};
+
+struct HeadWeights {
+  const float* head_tokens = nullptr;  // [4,1024] f32 (for heads API)
+  const float* query_w = nullptr;      // [256,2048]
+  const float* query_b = nullptr;      // [256]
+  const float* key_w = nullptr;        // [256,1026]
+  const float* key_b = nullptr;        // [256]
+  const float* prompt_w = nullptr;     // [256,1024]
+  const float* prompt_b = nullptr;     // [256]
+  const float* status_w = nullptr;     // [3,2048]
+  const float* status_b = nullptr;     // [3]
+  const float* step_w = nullptr;       // [7,2048]
+  const float* step_b = nullptr;       // [7]
+  std::vector<uint16_t> head_tokens_f16;  // [4,1024] fp16 copy for backbone gather
+};
+
+struct Impl {
+  OwnWeights weights;
+  id<MTLDevice> dev = nil;
+  id<MTLCommandQueue> queue = nil;
+  id<MTLLibrary> lib = nil;
+
+  id<MTLComputePipelineState> pso_gemm64 = nil;
+  id<MTLComputePipelineState> pso_gemm128 = nil;
+  id<MTLComputePipelineState> pso_embed = nil;
+  id<MTLComputePipelineState> pso_rmsnorm = nil;
+  id<MTLComputePipelineState> pso_final_norm = nil;
+  id<MTLComputePipelineState> pso_conv = nil;
+  id<MTLComputePipelineState> pso_gates = nil;
+  id<MTLComputePipelineState> pso_l2 = nil;
+  id<MTLComputePipelineState> pso_delta = nil;
+  id<MTLComputePipelineState> pso_gated_norm = nil;
+  id<MTLComputePipelineState> pso_attn_prep = nil;
+  id<MTLComputePipelineState> pso_gate_sig = nil;
+  id<MTLComputePipelineState> pso_flash = nil;
+  id<MTLComputePipelineState> pso_gate_mul = nil;
+  id<MTLComputePipelineState> pso_add = nil;
+  id<MTLComputePipelineState> pso_swiglu = nil;
+
+  LayerWeights layers[kLayers];
+  HeadWeights heads;
+  id<MTLBuffer> embed_tokens = nil;
+  id<MTLBuffer> state_proj_w = nil, state_proj_b = nil;
+  id<MTLBuffer> head_tokens_f16_buf = nil;
+  id<MTLBuffer> final_norm_w = nil;
+  Scratch scratch;
+
+  bool use_bm128 = true;
+
+  bool init(const std::string& weights_path, std::string* err);
+  bool ensure_scratch(int cap, std::string* err);
+  id<MTLComputePipelineState> make_pso(const char* name, std::string* err);
+  bool run_backbone_impl(const TextInputs& in, std::vector<float>& hidden, std::string* err);
+  bool run_embed_impl(const TextInputs& in, std::vector<float>& embeds, std::string* err);
+  bool run_heads_impl(const TextInputs& in, const float* hidden, StepResult& res, std::string* err);
+
+  // encoding helpers
+  void enc_gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A, id<MTLBuffer> B, id<MTLBuffer> C,
+                int M, int N, int K);
+  void enc_rmsnorm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> in, id<MTLBuffer> w, id<MTLBuffer> out,
+                   int rows, int dim, int in_stride, int out_stride, int in_off, int out_off, float eps,
+                   bool final_f32);
+  void enc_add(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> out, int n);
+  void enc_swiglu(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> g, id<MTLBuffer> u, id<MTLBuffer> out, int T,
+                  int D);
+};
+
+static std::unordered_map<const TextEngine*, Impl*> g_impls;
+
+id<MTLComputePipelineState> Impl::make_pso(const char* name, std::string* err) {
+  NSError* e = nil;
+  id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+  if (!fn) {
+    if (err) *err = std::string("missing shader function: ") + name + " (" + g_error_localized(e) + ")";
+    return nil;
+  }
+  id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&e];
+  if (!pso) {
+    if (err) *err = std::string("pipeline creation failed for ") + name + ": " + g_error_localized(e);
+    return nil;
+  }
+  return pso;
+}
+
+bool Impl::init(const std::string& weights_path, std::string* err) {
+  if (!weights.load(weights_path, err)) return false;
+
+  dev = MTLCreateSystemDefaultDevice();
+  if (!dev) {
+    if (err) *err = "no Metal device";
+    return false;
+  }
+  queue = [dev newCommandQueue];
+  if (!queue) {
+    if (err) *err = "failed to create Metal command queue";
+    return false;
+  }
+
+  NSError* e = nil;
+  NSString* src = [[NSString alloc] initWithBytes:kTextBackboneMetal
+                                           length:kTextBackboneMetalLen
+                                         encoding:NSUTF8StringEncoding];
+  if (!src) {
+    if (err) *err = "shader source is not valid UTF-8";
+    return false;
+  }
+  MTLCompileOptions* opts = [MTLCompileOptions new];
+  opts.languageVersion = MTLLanguageVersion4_1;
+  opts.fastMathEnabled = NO;
+  lib = [dev newLibraryWithSource:src options:opts error:&e];
+  if (!lib) {
+    if (err) *err = "shader compile failed: " + g_error_localized(e);
+    return false;
+  }
+
+  if (!(pso_gemm64 = make_pso("gemm_f16_bm64", err))) return false;
+  if (!(pso_gemm128 = make_pso("gemm_f16_bm128", err))) return false;
+  if (!(pso_embed = make_pso("embed_gather", err))) return false;
+  if (!(pso_rmsnorm = make_pso("rmsnorm_centred_f16", err))) return false;
+  if (!(pso_final_norm = make_pso("final_norm_centred_f32", err))) return false;
+  if (!(pso_conv = make_pso("gdn_conv_silu", err))) return false;
+  if (!(pso_gates = make_pso("gdn_gates", err))) return false;
+  if (!(pso_l2 = make_pso("gdn_qk_l2", err))) return false;
+  if (!(pso_delta = make_pso("gdn_delta", err))) return false;
+  if (!(pso_gated_norm = make_pso("gated_norm", err))) return false;
+  if (!(pso_attn_prep = make_pso("attn_prep", err))) return false;
+  if (!(pso_gate_sig = make_pso("attn_gate_sig", err))) return false;
+  if (!(pso_flash = make_pso("attn_flash_gqa", err))) return false;
+  if (!(pso_gate_mul = make_pso("attn_gate_mul", err))) return false;
+  if (!(pso_add = make_pso("add_f16", err))) return false;
+  if (!(pso_swiglu = make_pso("swiglu_f16", err))) return false;
+
+  // Backbone top-level tensors.
+  const std::string lm = "model.vlm_with_expert.vlm.model.language_model.";
+  embed_tokens = weight_buffer(dev, weights.find(lm + "embed_tokens.weight"),
+                               (lm + "embed_tokens.weight").c_str(), err);
+  if (!embed_tokens) return false;
+  state_proj_w = weight_buffer(dev, weights.find("model.state_proj.weight"), "model.state_proj.weight", err);
+  if (!state_proj_w) return false;
+  state_proj_b = weight_buffer(dev, weights.find("model.state_proj.bias"), "model.state_proj.bias", err);
+  if (!state_proj_b) return false;
+  {
+    const WTensor* t = weights.find(lm + "norm.weight");
+    if (!t || !t->is_fp32) {
+      if (err) *err = "missing/fp32 language_model.norm.weight";
+      return false;
+    }
+    final_norm_w = make_buffer(dev, t->data, tensor_bytes(t));
+  }
+
+  // Heads tensors (CPU mmap fp32).
+  {
+    auto getf = [&](const char* n) -> const float* {
+      const WTensor* t = weights.find(n);
+      if (!t || !t->is_fp32) {
+        if (err) *err = std::string("missing fp32 head tensor: ") + n;
+        return nullptr;
+      }
+      return t->f32();
+    };
+    if (!(heads.head_tokens = getf("model.head_tokens.weight"))) return false;
+    if (!(heads.query_w = getf("model.pointer_head.query.weight"))) return false;
+    if (!(heads.query_b = getf("model.pointer_head.query.bias"))) return false;
+    if (!(heads.key_w = getf("model.pointer_head.key.weight"))) return false;
+    if (!(heads.key_b = getf("model.pointer_head.key.bias"))) return false;
+    if (!(heads.prompt_w = getf("model.pointer_head.prompt_query.weight"))) return false;
+    if (!(heads.prompt_b = getf("model.pointer_head.prompt_query.bias"))) return false;
+    if (!(heads.status_w = getf("model.task_status_head.projection.weight"))) return false;
+    if (!(heads.status_b = getf("model.task_status_head.projection.bias"))) return false;
+    if (!(heads.step_w = getf("model.step_expert.projection.weight"))) return false;
+    if (!(heads.step_b = getf("model.step_expert.projection.bias"))) return false;
+    heads.head_tokens_f16.resize(4 * 1024);
+    for (int i = 0; i < 4 * 1024; ++i) heads.head_tokens_f16[i] = f32_to_f16_bits(heads.head_tokens[i]);
+    head_tokens_f16_buf = make_buffer(dev, heads.head_tokens_f16.data(), heads.head_tokens_f16.size() * 2);
+  }
+
+  // Layers.
+  for (int i = 0; i < kLayers; ++i) {
+    LayerWeights& L = layers[i];
+    L.full_attn = is_full_attention(i);
+    auto buf = [&](const char* suffix, bool expect_fp32) -> id<MTLBuffer> {
+      std::string name = layername(i, suffix);
+      const WTensor* t = weights.find(name);
+      if (!t) {
+        if (err) *err = "missing tensor: " + name;
+        return nil;
+      }
+      if (t->is_fp32 != expect_fp32) {
+        if (err) *err = "unexpected dtype for " + name;
+        return nil;
+      }
+      return make_buffer(dev, t->data, tensor_bytes(t));
+    };
+    if (!(L.in_norm = buf("input_layernorm.weight", true))) return false;
+    if (!(L.post_norm = buf("post_attention_layernorm.weight", true))) return false;
+    if (!(L.gate_w = buf("mlp.gate_proj.weight", false))) return false;
+    if (!(L.up_w = buf("mlp.up_proj.weight", false))) return false;
+    if (!(L.down_w = buf("mlp.down_proj.weight", false))) return false;
+    if (L.full_attn) {
+      if (!(L.q_w = buf("self_attn.q_proj.weight", false))) return false;
+      if (!(L.k_w = buf("self_attn.k_proj.weight", false))) return false;
+      if (!(L.v_w = buf("self_attn.v_proj.weight", false))) return false;
+      if (!(L.o_w = buf("self_attn.o_proj.weight", false))) return false;
+      if (!(L.q_norm = buf("self_attn.q_norm.weight", true))) return false;
+      if (!(L.k_norm = buf("self_attn.k_norm.weight", true))) return false;
+    } else {
+      if (!(L.in_qkv_w = buf("linear_attn.in_proj_qkv.weight", false))) return false;
+      if (!(L.in_z_w = buf("linear_attn.in_proj_z.weight", false))) return false;
+      if (!(L.in_b_w = buf("linear_attn.in_proj_b.weight", false))) return false;
+      if (!(L.in_a_w = buf("linear_attn.in_proj_a.weight", false))) return false;
+      if (!(L.out_w = buf("linear_attn.out_proj.weight", false))) return false;
+      if (!(L.conv_w = buf("linear_attn.conv1d.weight", false))) return false;
+      if (!(L.gdn_norm = buf("linear_attn.norm.weight", true))) return false;
+      if (!(L.A_log = buf("linear_attn.A_log", true))) return false;
+      if (!(L.dt_bias = buf("linear_attn.dt_bias", true))) return false;
+    }
+  }
+  return true;
+}
+
+bool Impl::ensure_scratch(int cap, std::string* err) {
+  if (scratch.cap >= cap) return true;
+  auto mk = [&](size_t bytes, const char* name) -> id<MTLBuffer> {
+    id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!b && err) *err = std::string("scratch allocation failed: ") + name;
+    return b;
+  };
+  Scratch s;
+  s.cap = cap;
+  const size_t C = static_cast<size_t>(cap);
+  bool ok = true;
+  auto chk = [&](id<MTLBuffer> b) { if (!b) ok = false; };
+  chk(s.x = mk(C * kHidden * 2, "x"));
+  chk(s.h_norm = mk(C * kHidden * 2, "h_norm"));
+  chk(s.mixed = mk(C * kGdnQkv * 2, "mixed"));
+  chk(s.conv_qk = mk(C * 4096 * 2, "conv_qk"));
+  chk(s.conv_v = mk(C * 2048 * 2, "conv_v"));
+  chk(s.qf = mk(C * 2048 * 4, "qf"));
+  chk(s.kf = mk(C * 2048 * 4, "kf"));
+  chk(s.beta = mk(C * 16 * 4, "beta"));
+  chk(s.decay = mk(C * 16 * 4, "decay"));
+  chk(s.gdn_y = mk(C * 2048 * 4, "gdn_y"));
+  chk(s.z = mk(C * 2048 * 2, "z"));
+  chk(s.gated = mk(C * 2048 * 2, "gated"));
+  chk(s.attn_out = mk(C * kHidden * 2, "attn_out"));
+  chk(s.qg = mk(C * 4096 * 2, "qg"));
+  chk(s.kproj = mk(C * 512 * 2, "kproj"));
+  chk(s.vproj = mk(C * 512 * 2, "vproj"));
+  chk(s.qn = mk(C * 2048 * 2, "qn"));
+  chk(s.kn = mk(C * 512 * 2, "kn"));
+  chk(s.gate_sig = mk(C * 2048 * 2, "gate_sig"));
+  chk(s.attn_o = mk(C * 2048 * 2, "attn_o"));
+  chk(s.gate_buf = mk(C * kMlp * 2, "gate_buf"));
+  chk(s.up_buf = mk(C * kMlp * 2, "up_buf"));
+  chk(s.mlp_out = mk(C * kHidden * 2, "mlp_out"));
+  chk(s.hidden_f32 = mk(C * kHidden * 4, "hidden_f32"));
+  if (!ok) {
+    if (err) *err = "failed to allocate Metal scratch buffers";
+    return false;
+  }
+  scratch = s;
+  return true;
+}
+
+void Impl::enc_gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A, id<MTLBuffer> B, id<MTLBuffer> C,
+                    int M, int N, int K) {
+  struct GemmParams {
+    int M, N, K;
+  } gp{M, N, K};
+  const bool bm128 = use_bm128 && M >= 192;
+  id<MTLComputePipelineState> pso = bm128 ? pso_gemm128 : pso_gemm64;
+  const int BM = bm128 ? 128 : 64;
+  [enc setComputePipelineState:pso];
+  [enc setBuffer:A offset:0 atIndex:0];
+  [enc setBuffer:B offset:0 atIndex:1];
+  [enc setBuffer:C offset:0 atIndex:2];
+  [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+  [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + BM - 1) / BM, 1)
+      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void Impl::enc_rmsnorm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> in, id<MTLBuffer> w, id<MTLBuffer> out,
+                       int rows, int dim, int in_stride, int out_stride, int in_off, int out_off, float eps,
+                       bool final_f32) {
+  struct NormParams {
+    int rows, dim, in_stride, out_stride, in_offset, out_offset;
+    float eps;
+    int pad0;
+  } np{rows, dim, in_stride, out_stride, in_off, out_off, eps, 0};
+  [enc setComputePipelineState:final_f32 ? pso_final_norm : pso_rmsnorm];
+  [enc setBuffer:in offset:0 atIndex:0];
+  [enc setBuffer:w offset:0 atIndex:1];
+  [enc setBuffer:out offset:0 atIndex:2];
+  [enc setBytes:&np length:sizeof(np) atIndex:3];
+  [enc dispatchThreadgroups:MTLSizeMake((rows + 0) / 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+}
+
+void Impl::enc_add(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> a, id<MTLBuffer> b, id<MTLBuffer> out, int n) {
+  struct ElemParams {
+    int n;
+  } ep{n};
+  [enc setComputePipelineState:pso_add];
+  [enc setBuffer:a offset:0 atIndex:0];
+  [enc setBuffer:b offset:0 atIndex:1];
+  [enc setBuffer:out offset:0 atIndex:2];
+  [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+  [enc dispatchThreadgroups:MTLSizeMake((n + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void Impl::enc_swiglu(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> g, id<MTLBuffer> u, id<MTLBuffer> out,
+                      int T, int D) {
+  struct SwiGLUParams {
+    int T, D;
+  } sp{T, D};
+  [enc setComputePipelineState:pso_swiglu];
+  [enc setBuffer:g offset:0 atIndex:0];
+  [enc setBuffer:u offset:0 atIndex:1];
+  [enc setBuffer:out offset:0 atIndex:2];
+  [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+  [enc dispatchThreadgroups:MTLSizeMake((D + 255) / 256, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+// Upload helper for per-run input arrays.
+struct RunInputs {
+  int T = 0, cap = 0;
+  int frame_tokens = 0, fovea_tokens = 0;
+  id<MTLBuffer> token_ids = nil, segment = nil, index = nil, projection_state = nil;
+  id<MTLBuffer> frame_tokens_b = nil, fovea_tokens_b = nil;
+  id<MTLBuffer> cos_tab = nil, sin_tab = nil;
+};
+
+bool prepare_inputs(Impl* I, const TextInputs& in, RunInputs& r, std::string* err) {
+  const int T = in.seq_len;
+  if (T <= 0 || !in.segment || !in.index || !in.positions || !in.projection_state ||
+      !in.vit_frame_tokens || !in.vit_fovea_tokens) {
+    if (err) *err = "invalid TextInputs (null pointer or seq_len<=0)";
+    return false;
+  }
+  r.T = T;
+  r.cap = (T + 127) & ~127;
+  r.frame_tokens = in.frame_tokens;
+  r.fovea_tokens = in.fovea_tokens;
+
+  int max_text_idx = -1;
+  for (int t = 0; t < T; ++t) {
+    if (in.segment[t] == 0) max_text_idx = std::max(max_text_idx, in.index[t]);
+  }
+  const int text_count = max_text_idx + 1;
+  if (max_text_idx >= 0) {
+    if (!in.token_ids) {
+      if (err) *err = "token_ids is null but TEXT tokens exist";
+      return false;
+    }
+    r.token_ids = make_buffer(I->dev, in.token_ids, static_cast<size_t>(text_count) * sizeof(int32_t));
+  } else {
+    int dummy = 0;
+    r.token_ids = make_buffer(I->dev, &dummy, sizeof(int32_t));
+  }
+  r.segment = make_buffer(I->dev, in.segment, static_cast<size_t>(T) * sizeof(int32_t));
+  r.index = make_buffer(I->dev, in.index, static_cast<size_t>(T) * sizeof(int32_t));
+  r.projection_state = make_buffer(I->dev, in.projection_state, static_cast<size_t>(kStateRows * 5) * sizeof(float));
+
+  const size_t frame_n = static_cast<size_t>(std::max(r.frame_tokens, 1)) * kHidden;
+  const size_t fovea_n = static_cast<size_t>(std::max(r.fovea_tokens, 1)) * kHidden;
+  r.frame_tokens_b = make_buffer(I->dev, in.vit_frame_tokens, frame_n * sizeof(float));
+  r.fovea_tokens_b = make_buffer(I->dev, in.vit_fovea_tokens, fovea_n * sizeof(float));
+
+  // MRoPE tables (fp16, [T,32]) per spec §2.5.
+  std::vector<uint16_t> cos_h(static_cast<size_t>(T) * 32), sin_h(static_cast<size_t>(T) * 32);
+  float inv[32];
+  for (int i = 0; i < 32; ++i) {
+    const float exponent = static_cast<float>(2 * i) / static_cast<float>(kRotaryDim);
+    inv[i] = 1.0f / std::pow(1e7f, exponent);
+  }
+  for (int t = 0; t < T; ++t) {
+    const int32_t* pos = in.positions + static_cast<size_t>(t) * 3;
+    for (int j = 0; j < 32; ++j) {
+      int axis = 0;
+      // MROPE_OFFSETS=(1,2); row1 span [1,33) step 3; row2 span [2,30) step 3.
+      if (j < 33 && (j % 3) == 1) axis = 1;
+      else if (j < 30 && (j % 3) == 2) axis = 2;
+      const float f = static_cast<float>(pos[axis]) * inv[j];
+      cos_h[static_cast<size_t>(t) * 32 + j] = f32_to_f16_bits(std::cos(f));
+      sin_h[static_cast<size_t>(t) * 32 + j] = f32_to_f16_bits(std::sin(f));
+    }
+  }
+  r.cos_tab = make_buffer(I->dev, cos_h.data(), cos_h.size() * 2);
+  r.sin_tab = make_buffer(I->dev, sin_h.data(), sin_h.size() * 2);
+  return true;
+}
+
+void encode_embed(Impl* I, id<MTLComputeCommandEncoder> enc, const RunInputs& r, id<MTLBuffer> out) {
+  struct EmbedParams {
+    int T, frame_tokens, fovea_tokens;
+  } ep{r.T, r.frame_tokens, r.fovea_tokens};
+  [enc setComputePipelineState:I->pso_embed];
+  [enc setBuffer:r.token_ids offset:0 atIndex:0];
+  [enc setBuffer:r.segment offset:0 atIndex:1];
+  [enc setBuffer:r.index offset:0 atIndex:2];
+  [enc setBuffer:r.projection_state offset:0 atIndex:3];
+  [enc setBuffer:r.frame_tokens_b offset:0 atIndex:4];
+  [enc setBuffer:r.fovea_tokens_b offset:0 atIndex:5];
+  [enc setBuffer:I->embed_tokens offset:0 atIndex:6];
+  [enc setBuffer:I->state_proj_w offset:0 atIndex:7];
+  [enc setBuffer:I->state_proj_b offset:0 atIndex:8];
+  [enc setBuffer:I->head_tokens_f16_buf offset:0 atIndex:9];
+  [enc setBuffer:out offset:0 atIndex:10];
+  [enc setBytes:&ep length:sizeof(ep) atIndex:11];
+  [enc dispatchThreadgroups:MTLSizeMake(4, r.T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+bool Impl::run_embed_impl(const TextInputs& in, std::vector<float>& embeds, std::string* err) {
+  RunInputs r;
+  if (!prepare_inputs(this, in, r, err)) return false;
+  if (!ensure_scratch(r.cap, err)) return false;
+  id<MTLCommandBuffer> cb = [queue commandBuffer];
+  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  encode_embed(this, enc, r, scratch.x);
+  [enc endEncoding];
+  // Convert x (half) to float on CPU after completion.
+  [cb commit];
+  [cb waitUntilCompleted];
+  if (cb.status != MTLCommandBufferStatusCompleted) {
+    if (err) *err = "embed command buffer failed: " + g_error_localized(cb.error);
+    return false;
+  }
+  const uint16_t* xh = static_cast<const uint16_t*>(scratch.x.contents);
+  embeds.resize(static_cast<size_t>(r.T) * kHidden);
+  for (size_t i = 0; i < embeds.size(); ++i) embeds[i] = f16_bits_to_f32(xh[i]);
+  return true;
+}
+
+bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>& hidden, std::string* err) {
+  RunInputs r;
+  if (!prepare_inputs(this, in, r, err)) return false;
+  const int T = r.T;
+  if (!ensure_scratch(r.cap, err)) return false;
+  Scratch& s = scratch;
+
+  id<MTLCommandBuffer> cb = [queue commandBuffer];
+  if (!cb) {
+    if (err) *err = "failed to create command buffer";
+    return false;
+  }
+  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  encode_embed(this, enc, r, s.x);
+
+  for (int i = 0; i < kLayers; ++i) {
+    const LayerWeights& L = layers[i];
+    enc_rmsnorm(enc, s.x, L.in_norm, s.h_norm, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f, false);
+    if (!L.full_attn) {
+      // GatedDeltaNet layer
+      enc_gemm(enc, s.h_norm, L.in_qkv_w, s.mixed, T, kGdnQkv, kHidden);
+      enc_gemm(enc, s.h_norm, L.in_z_w, s.z, T, 2048, kHidden);
+      {
+        struct GdnGateParams { int T; } gp{T};
+        [enc setComputePipelineState:pso_gates];
+        [enc setBuffer:s.h_norm offset:0 atIndex:0];
+        [enc setBuffer:L.in_b_w offset:0 atIndex:1];
+        [enc setBuffer:L.in_a_w offset:0 atIndex:2];
+        [enc setBuffer:L.A_log offset:0 atIndex:3];
+        [enc setBuffer:L.dt_bias offset:0 atIndex:4];
+        [enc setBuffer:s.beta offset:0 atIndex:5];
+        [enc setBuffer:s.decay offset:0 atIndex:6];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      }
+      {
+        struct ConvParams { int T, C; } cp{T, kGdnQkv};
+        [enc setComputePipelineState:pso_conv];
+        [enc setBuffer:s.mixed offset:0 atIndex:0];
+        [enc setBuffer:L.conv_w offset:0 atIndex:1];
+        [enc setBuffer:s.conv_qk offset:0 atIndex:2];
+        [enc setBuffer:s.conv_v offset:0 atIndex:3];
+        [enc setBytes:&cp length:sizeof(cp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(kGdnQkv / 256, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      }
+      {
+        struct L2Params { int T; } lp{T};
+        [enc setComputePipelineState:pso_l2];
+        [enc setBuffer:s.conv_qk offset:0 atIndex:0];
+        [enc setBuffer:s.qf offset:0 atIndex:1];
+        [enc setBuffer:s.kf offset:0 atIndex:2];
+        [enc setBytes:&lp length:sizeof(lp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 32, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      }
+      {
+        struct GdnDeltaParams { int T; } dp{T};
+        [enc setComputePipelineState:pso_delta];
+        [enc setBuffer:s.qf offset:0 atIndex:0];
+        [enc setBuffer:s.kf offset:0 atIndex:1];
+        [enc setBuffer:s.conv_v offset:0 atIndex:2];
+        [enc setBuffer:s.decay offset:0 atIndex:3];
+        [enc setBuffer:s.beta offset:0 atIndex:4];
+        [enc setBuffer:s.gdn_y offset:0 atIndex:5];
+        [enc setBytes:&dp length:sizeof(dp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 32, 16) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      }
+      {
+        struct GdnDeltaParams { int T; } gp{T};
+        [enc setComputePipelineState:pso_gated_norm];
+        [enc setBuffer:s.gdn_y offset:0 atIndex:0];
+        [enc setBuffer:s.z offset:0 atIndex:1];
+        [enc setBuffer:L.gdn_norm offset:0 atIndex:2];
+        [enc setBuffer:s.gated offset:0 atIndex:3];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      }
+      enc_gemm(enc, s.gated, L.out_w, s.attn_out, T, kHidden, 2048);
+    } else {
+      // FullAttention layer
+      enc_gemm(enc, s.h_norm, L.q_w, s.qg, T, 4096, kHidden);
+      enc_gemm(enc, s.h_norm, L.k_w, s.kproj, T, 512, kHidden);
+      enc_gemm(enc, s.h_norm, L.v_w, s.vproj, T, 512, kHidden);
+      {
+        struct AttnPrepParams { int T; } ap{T};
+        [enc setComputePipelineState:pso_attn_prep];
+        [enc setBuffer:s.qg offset:0 atIndex:0];
+        [enc setBuffer:s.kproj offset:0 atIndex:1];
+        [enc setBuffer:L.q_norm offset:0 atIndex:2];
+        [enc setBuffer:L.k_norm offset:0 atIndex:3];
+        [enc setBuffer:r.cos_tab offset:0 atIndex:4];
+        [enc setBuffer:r.sin_tab offset:0 atIndex:5];
+        [enc setBuffer:s.qn offset:0 atIndex:6];
+        [enc setBuffer:s.kn offset:0 atIndex:7];
+        [enc setBytes:&ap length:sizeof(ap) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 10, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      }
+      {
+        struct GateParams { int T; } gp{T};
+        [enc setComputePipelineState:pso_gate_sig];
+        [enc setBuffer:s.qg offset:0 atIndex:0];
+        [enc setBuffer:s.gate_sig offset:0 atIndex:1];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(8, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      }
+      {
+        struct FlashParams { int T; float scale; } fp{T, 1.0f / 16.0f};
+        [enc setComputePipelineState:pso_flash];
+        [enc setBuffer:s.qn offset:0 atIndex:0];
+        [enc setBuffer:s.kn offset:0 atIndex:1];
+        [enc setBuffer:s.vproj offset:0 atIndex:2];
+        [enc setBuffer:s.attn_o offset:0 atIndex:3];
+        [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((T + 3) / 4, kAttnHeads, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      }
+      {
+        struct GateParams { int T; } gp{T};
+        [enc setComputePipelineState:pso_gate_mul];
+        [enc setBuffer:s.attn_o offset:0 atIndex:0];
+        [enc setBuffer:s.gate_sig offset:0 atIndex:1];
+        [enc setBuffer:s.gated offset:0 atIndex:2];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(8, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      }
+      enc_gemm(enc, s.gated, L.o_w, s.attn_out, T, kHidden, 2048);
+    }
+
+    // residual: x += attn_out
+    enc_add(enc, s.x, s.attn_out, s.x, T * kHidden);
+    // post attention norm + MLP
+    enc_rmsnorm(enc, s.x, L.post_norm, s.h_norm, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f, false);
+    enc_gemm(enc, s.h_norm, L.gate_w, s.gate_buf, T, kMlp, kHidden);
+    enc_gemm(enc, s.h_norm, L.up_w, s.up_buf, T, kMlp, kHidden);
+    enc_swiglu(enc, s.gate_buf, s.up_buf, s.gate_buf, T, kMlp);
+    enc_gemm(enc, s.gate_buf, L.down_w, s.mlp_out, T, kHidden, kMlp);
+    // residual: x += mlp_out
+    enc_add(enc, s.x, s.mlp_out, s.x, T * kHidden);
+  }
+
+  enc_rmsnorm(enc, s.x, final_norm_w, s.hidden_f32, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f, true);
+  [enc endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  if (cb.status != MTLCommandBufferStatusCompleted) {
+    if (err) *err = "backbone command buffer failed: " + g_error_localized(cb.error);
+    return false;
+  }
+  const float* out = static_cast<const float*>(s.hidden_f32.contents);
+  hidden.assign(out, out + static_cast<size_t>(T) * kHidden);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// FP32 heads (CPU, Accelerate sgemm for projections).
+// ---------------------------------------------------------------------------
+void layernorm_row(const float* x, int n, float eps, float* out) {
+  double sum = 0.0;
+  for (int i = 0; i < n; ++i) sum += x[i];
+  const float mean = static_cast<float>(sum / n);
+  double var = 0.0;
+  for (int i = 0; i < n; ++i) {
+    const float d = x[i] - mean;
+    var += static_cast<double>(d) * d;
+  }
+  const float inv = 1.0f / std::sqrt(static_cast<float>(var / n) + eps);
+  for (int i = 0; i < n; ++i) out[i] = (x[i] - mean) * inv;
+}
+
+inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult& res, std::string* err) {
+  const int T = in.seq_len;
+  const int P = in.prompt_len;
+  if (T < 4 || !hidden || !in.image_positions || !in.image_sizes || !in.segment) {
+    if (err) *err = "run_heads: invalid inputs";
+    return false;
+  }
+  if (P <= 0 || P > T) {
+    if (err) *err = "run_heads: invalid prompt_len";
+    return false;
+  }
+
+  // status_vec = concat(H[T-4], H[T-3]); action_vec = concat(H[T-2], H[T-1])
+  std::vector<float> status_vec(2048), action_vec(2048);
+  std::memcpy(status_vec.data(), hidden + static_cast<size_t>(T - 4) * 1024, 1024 * sizeof(float));
+  std::memcpy(status_vec.data() + 1024, hidden + static_cast<size_t>(T - 3) * 1024, 1024 * sizeof(float));
+  std::memcpy(action_vec.data(), hidden + static_cast<size_t>(T - 2) * 1024, 1024 * sizeof(float));
+  std::memcpy(action_vec.data() + 1024, hidden + static_cast<size_t>(T - 1) * 1024, 1024 * sizeof(float));
+
+  // Task status logits.
+  for (int j = 0; j < 3; ++j) {
+    double acc = 0.0;
+    const float* w = heads.status_w + static_cast<size_t>(j) * 2048;
+    for (int k = 0; k < 2048; ++k) acc += static_cast<double>(w[k]) * status_vec[k];
+    res.status_logits[j] = static_cast<float>(acc) + heads.status_b[j];
+  }
+  {
+    float mx = res.status_logits[0];
+    for (int j = 1; j < 3; ++j) mx = std::max(mx, res.status_logits[j]);
+    float sum = 0.0f;
+    for (int j = 0; j < 3; ++j) {
+      res.status_probs[j] = std::exp(res.status_logits[j] - mx);
+      sum += res.status_probs[j];
+    }
+    for (int j = 0; j < 3; ++j) res.status_probs[j] /= sum;
+  }
+
+  // Step expert logits.
+  for (int j = 0; j < 7; ++j) {
+    double acc = 0.0;
+    const float* w = heads.step_w + static_cast<size_t>(j) * 2048;
+    for (int k = 0; k < 2048; ++k) acc += static_cast<double>(w[k]) * action_vec[k];
+    const float v = static_cast<float>(acc) + heads.step_b[j];
+    res.gesture_logits[j] = v;
+  }
+  const bool left_held = (2.0f * in.newest_state_raw[2] - 1.0f) > 0.0f;
+  float masked[7];
+  for (int j = 0; j < 7; ++j) masked[j] = res.gesture_logits[j];
+  if (left_held) {
+    masked[4] = -INFINITY;
+    masked[5] = -INFINITY;
+    masked[6] = -INFINITY;
+  }
+  int gesture = 0;
+  for (int j = 1; j < 7; ++j) {
+    if (masked[j] > masked[gesture]) gesture = j;
+  }
+  res.gesture = gesture;
+
+  // Pointer head.
+  std::vector<float> action_normed(2048);
+  layernorm_row(action_vec.data(), 2048, 1e-5f, action_normed.data());
+  std::vector<float> query(256);
+  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, 1, 256, 2048, 1.0f, action_normed.data(), 2048,
+              heads.query_w, 2048, 0.0f, query.data(), 256);
+  for (int j = 0; j < 256; ++j) query[j] += heads.query_b[j];
+
+  // Image tokens: image_mask = all(image_sizes > 0).
+  std::vector<int> img_tokens;
+  img_tokens.reserve(T);
+  for (int t = 0; t < T; ++t) {
+    if (in.image_sizes[2 * t] > 0.0f && in.image_sizes[2 * t + 1] > 0.0f) img_tokens.push_back(t);
+  }
+  const int N = static_cast<int>(img_tokens.size());
+  if (N == 0) {
+    if (err) *err = "pointer head: no image tokens";
+    return false;
+  }
+  std::vector<float> img_normed(static_cast<size_t>(N) * 1024);
+  for (int k = 0; k < N; ++k) {
+    layernorm_row(hidden + static_cast<size_t>(img_tokens[k]) * 1024, 1024, 1e-5f,
+                  img_normed.data() + static_cast<size_t>(k) * 1024);
+  }
+  std::vector<float> key_in(static_cast<size_t>(N) * 1026);
+  for (int k = 0; k < N; ++k) {
+    float* row = key_in.data() + static_cast<size_t>(k) * 1026;
+    std::memcpy(row, img_normed.data() + static_cast<size_t>(k) * 1024, 1024 * sizeof(float));
+    const int t = img_tokens[k];
+    row[1024] = in.image_positions[2 * t];
+    row[1025] = in.image_positions[2 * t + 1];
+  }
+  std::vector<float> key_out(static_cast<size_t>(N) * 256);
+  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, N, 256, 1026, 1.0f, key_in.data(), 1026, heads.key_w, 1026,
+              0.0f, key_out.data(), 256);
+  for (int k = 0; k < N; ++k) {
+    float* row = key_out.data() + static_cast<size_t>(k) * 256;
+    for (int j = 0; j < 256; ++j) row[j] += heads.key_b[j];
+  }
+  std::vector<float> prompt_normed(static_cast<size_t>(P) * 1024);
+  for (int t = 0; t < P; ++t) {
+    layernorm_row(hidden + static_cast<size_t>(t) * 1024, 1024, 1e-5f,
+                  prompt_normed.data() + static_cast<size_t>(t) * 1024);
+  }
+  std::vector<float> pq(static_cast<size_t>(P) * 256);
+  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, P, 256, 1024, 1.0f, prompt_normed.data(), 1024,
+              heads.prompt_w, 1024, 0.0f, pq.data(), 256);
+  for (int t = 0; t < P; ++t) {
+    float* row = pq.data() + static_cast<size_t>(t) * 256;
+    for (int j = 0; j < 256; ++j) row[j] += heads.prompt_b[j];
+  }
+  const int Q = P + 1;
+  std::vector<float> queries(static_cast<size_t>(Q) * 256);
+  std::memcpy(queries.data(), query.data(), 256 * sizeof(float));
+  std::memcpy(queries.data() + 256, pq.data(), static_cast<size_t>(P) * 256 * sizeof(float));
+  std::vector<float> scores(static_cast<size_t>(Q) * N);
+  cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, Q, N, 256, 1.0f, queries.data(), 256, key_out.data(), 256,
+              0.0f, scores.data(), N);
+  const float score_scale = 1.0f / std::sqrt(256.0f);
+  for (size_t i = 0; i < scores.size(); ++i) scores[i] *= score_scale;
+
+  // heatmap = logsumexp over queries dim.
+  std::vector<float> heat(N);
+  for (int k = 0; k < N; ++k) {
+    float mx = -INFINITY;
+    for (int q = 0; q < Q; ++q) mx = std::max(mx, scores[static_cast<size_t>(q) * N + k]);
+    double sum = 0.0;
+    for (int q = 0; q < Q; ++q) sum += std::exp(scores[static_cast<size_t>(q) * N + k] - mx);
+    heat[k] = mx + static_cast<float>(std::log(sum));
+  }
+
+  // Global-first pointer decode.
+  std::vector<int> is_crop(N);
+  for (int k = 0; k < N; ++k) is_crop[k] = (in.segment[img_tokens[k]] == 2) ? 1 : 0;
+
+  int best_full = -1;
+  for (int k = 0; k < N; ++k) {
+    if (is_crop[k]) continue;
+    if (best_full < 0 || heat[k] > heat[best_full]) best_full = k;
+  }
+  if (best_full < 0) {
+    if (err) *err = "pointer head: no full-frame tokens";
+    return false;
+  }
+  auto pos_of = [&](int k, float& px, float& py) {
+    const int t = img_tokens[k];
+    px = in.image_positions[2 * t];
+    py = in.image_positions[2 * t + 1];
+  };
+  auto size_of = [&](int k, float& sx, float& sy) {
+    const int t = img_tokens[k];
+    sx = in.image_sizes[2 * t];
+    sy = in.image_sizes[2 * t + 1];
+  };
+  float cx, cy, sx, sy;
+  pos_of(best_full, cx, cy);
+  size_of(best_full, sx, sy);
+
+  // locate_inside_crop over crop tokens
+  float low_x = INFINITY, low_y = INFINITY, high_x = -INFINITY, high_y = -INFINITY;
+  bool has_crop = false;
+  for (int k = 0; k < N; ++k) {
+    if (!is_crop[k]) continue;
+    has_crop = true;
+    float px, py, kx, ky;
+    pos_of(k, px, py);
+    size_of(k, kx, ky);
+    low_x = std::min(low_x, px - kx * 0.5f);
+    high_x = std::max(high_x, px + kx * 0.5f);
+    low_y = std::min(low_y, py - ky * 0.5f);
+    high_y = std::max(high_y, py + ky * 0.5f);
+  }
+  const bool covered = has_crop && (cx >= low_x) && (cx < high_x) && (cy >= low_y) && (cy < high_y);
+  std::vector<int> nearby(N, 0);
+  bool nearby_any = false;
+  for (int k = 0; k < N; ++k) {
+    if (!is_crop[k]) continue;
+    float px, py;
+    pos_of(k, px, py);
+    const bool nb = std::fabs(px - cx) <= 1.5f * sx && std::fabs(py - cy) <= 1.5f * sy;
+    nearby[k] = nb ? 1 : 0;
+    nearby_any = nearby_any || nb;
+  }
+  std::vector<int> mask(N, 0);
+  if (covered && nearby_any) {
+    for (int k = 0; k < N; ++k) mask[k] = nearby[k];
+  } else {
+    for (int k = 0; k < N; ++k) mask[k] = is_crop[k] ? 0 : 1;
+  }
+
+  int best = -1;
+  for (int k = 0; k < N; ++k) {
+    if (!mask[k]) continue;
+    if (best < 0 || heat[k] > heat[best]) best = k;
+  }
+  float bx, by, bsx, bsy;
+  pos_of(best, bx, by);
+  size_of(best, bsx, bsy);
+  std::vector<int> cand(N, 0);
+  int first_cand = -1;
+  for (int k = 0; k < N; ++k) {
+    if (!mask[k]) continue;
+    float px, py, kx, ky;
+    pos_of(k, px, py);
+    size_of(k, kx, ky);
+    const bool near = std::fabs(px - bx) <= 1.5f * bsx && std::fabs(py - by) <= 1.5f * bsy;
+    const bool same_scale = (kx == bsx) && (ky == bsy);
+    if (near && same_scale) {
+      cand[k] = 1;
+      if (first_cand < 0) first_cand = k;
+    }
+  }
+  if (first_cand < 0) {
+    if (err) *err = "pointer head: empty candidate set";
+    return false;
+  }
+  float hmax = -INFINITY;
+  for (int k = 0; k < N; ++k) {
+    if (cand[k]) hmax = std::max(hmax, heat[k]);
+  }
+  double wsum = 0.0, wx = 0.0, wy = 0.0;
+  for (int k = 0; k < N; ++k) {
+    if (!cand[k]) continue;
+    const double w = std::exp(static_cast<double>(heat[k] - hmax));
+    float px, py;
+    pos_of(k, px, py);
+    wsum += w;
+    wx += w * px;
+    wy += w * py;
+  }
+  const float out_x = static_cast<float>(wx / wsum);
+  const float out_y = static_cast<float>(wy / wsum);
+  res.pointer_xy[0] = clamp01(out_x);
+  res.pointer_xy[1] = clamp01(out_y);
+
+  // Decode actions (decode_predicted_step_rows + StepExpert.decode, mean/std 0.5).
+  const float px = res.pointer_xy[0];
+  const float py = res.pointer_xy[1];
+  const bool left_free = (gesture == 4 || gesture == 5 || gesture == 6);
+  for (int row = 0; row < 4; ++row) {
+    float left = 0.0f, right = 0.0f, scroll = 0.0f;
+    const bool l = (gesture == 1) || (row == 0 && (gesture != 0 || left_held)) ||
+                   (gesture == 3 && row == 2);
+    if (l && !left_free) left = 1.0f;
+    if (gesture == 4 && row == 0) right = 1.0f;
+    if (row == 0) {
+      if (gesture == 5) scroll = 1.0f;
+      else if (gesture == 6) scroll = -1.0f;
+    }
+    res.actions[row][0] = px;
+    res.actions[row][1] = py;
+    res.actions[row][2] = left;
+    res.actions[row][3] = right;
+    res.actions[row][4] = scroll;
+  }
+  res.step_status = 0;
+  return true;
+}
+
+}  // namespace
+
+struct TextEngine::Impl {
+  ::dexter::Impl inner;
+};
+
+TextEngine::TextEngine() : impl_(new Impl()) {
+  g_impls[this] = &impl_->inner;
+}
+TextEngine::~TextEngine() {
+  g_impls.erase(this);
+  delete impl_;
+  impl_ = nullptr;
+}
+
+bool TextEngine::init(const std::string& weights_bin_path, std::string* err) {
+  return impl_->inner.init(weights_bin_path, err);
+}
+
+bool TextEngine::run_backbone(const TextInputs& in, std::vector<float>& hidden, std::string* err) {
+  return impl_->inner.run_backbone_impl(in, hidden, err);
+}
+
+bool TextEngine::run_heads(const TextInputs& in, const float* hidden, StepResult& res, std::string* err) {
+  return impl_->inner.run_heads_impl(in, hidden, res, err);
+}
+
+bool TextEngine::run(const TextInputs& in, StepResult& res, std::string* err) {
+  std::vector<float> hidden;
+  if (!run_backbone(in, hidden, err)) return false;
+  return run_heads(in, hidden.data(), res, err);
+}
+
+// Test-only helper: run only the input embedding gather (for comparing embeds.npy).
+bool debug_embeds(TextEngine* engine, const TextInputs& in, std::vector<float>& embeds, std::string* err) {
+  auto it = g_impls.find(engine);
+  if (it == g_impls.end()) {
+    if (err) *err = "debug_embeds: unknown engine";
+    return false;
+  }
+  return it->second->run_embed_impl(in, embeds, err);
+}
+
+}  // namespace dexter
