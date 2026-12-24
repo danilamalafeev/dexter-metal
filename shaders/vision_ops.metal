@@ -1,0 +1,541 @@
+// Native Metal 4.1 MPP kernels for the Dexter-1-0.8B Qwen3.5 ViT vision tower.
+// Runtime-compiled via MTLDevice newLibraryWithSource (MTLLanguageVersion4_1).
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+// ---------------------------------------------------------------------------
+// Shared parameter structs
+// ---------------------------------------------------------------------------
+struct GemmParams {
+    uint M;      // actual output rows
+    uint N;      // output cols (multiple of 64)
+    uint K;      // inner dim (multiple of 128)
+    uint M_pad;  // A/C rows allocated (M rounded up to 128)
+    uint flags;  // bit0 bias, bit1 gelu_tanh, bit2 gelu_erf, bit3 add pos table
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+#define GEMM_FLAG_BIAS      1u
+#define GEMM_FLAG_GELU_TANH 2u
+#define GEMM_FLAG_GELU_ERF  4u
+#define GEMM_FLAG_POS       8u
+
+// ---------------------------------------------------------------------------
+// Activation helpers (match MLX fp16 elementwise semantics bit-for-bit)
+// ---------------------------------------------------------------------------
+static inline half vit_hmul(half a, half b) { return half(float(a) * float(b)); }
+static inline half vit_hadd(half a, half b) { return half(float(a) + float(b)); }
+
+// MLX nn.gelu_approx on fp16:
+//   t = clip(x,-10,10); u = 1 + tanh(sqrt(2/pi)*(t + 0.044715*t^3)); return (0.5*x)*u
+static inline half vit_gelu_tanh_half(half xh) {
+    half t = half(metal::clamp(float(xh), -10.0f, 10.0f));
+    half t2 = vit_hmul(t, t);
+    half t3 = vit_hmul(t2, t);
+    half k = half(0.7978845608028654f);
+    half c = half(0.044715f);
+    half inner = vit_hadd(t, vit_hmul(c, t3));
+    half z = vit_hmul(k, inner);
+    // MLX tanh kernel uses metal::precise::tanh on the input dtype.
+    half th = metal::precise::tanh(z);
+    half u = vit_hadd(half(1.0f), th);
+    return vit_hmul(vit_hmul(half(0.5f), xh), u);
+}
+
+// MLX erf approximation (erf.h + expm1f.h, max error <1 ulp)
+static inline float vit_mlx_expm1f_scaled_unchecked(float a, float b) {
+    float f, j, r, s, t, u, v, x, y;
+    int i;
+    j = metal::fma(1.442695f, a, 12582912.f);
+    j = j - 12582912.0f;
+    i = (int)j;
+    f = metal::fma(j, -6.93145752e-1f, a);
+    f = metal::fma(j, -1.42860677e-6f, f);
+    s = f * f;
+    if (a == 0.0f) s = a;
+    r = 1.97350979e-4f;
+    r = metal::fma(r, f, 1.39309070e-3f);
+    r = metal::fma(r, f, 8.33343994e-3f);
+    r = metal::fma(r, f, 4.16668020e-2f);
+    r = metal::fma(r, f, 1.66666716e-1f);
+    r = metal::fma(r, f, 4.99999970e-1f);
+    u = (j == 1) ? (f + 0.5f) : f;
+    v = metal::fma(r, s, u);
+    s = 0.5f * b;
+    t = ldexp(s, i);
+    y = t - s;
+    x = (t - y) - s;
+    r = metal::fma(v, t, x) + y;
+    r = r + r;
+    if (j == 0) r = v;
+    if (j == 1) r = v + v;
+    return r;
+}
+
+static inline float vit_mlx_expm1f(float a) {
+    float r = vit_mlx_expm1f_scaled_unchecked(a, 1.0f);
+    if (metal::abs(a - 1.0f) > 88.0f) {
+        r = pow(2.0f, a);
+        r = metal::fma(r, r, -1.0f);
+    }
+    return r;
+}
+
+static inline float vit_mlx_erf(float a) {
+    float r, s, t, u;
+    t = metal::abs(a);
+    s = a * a;
+    if (t > 0.927734375f) {
+        r = metal::fma(-1.72853470e-5f, t, 3.83197126e-4f);
+        u = metal::fma(-3.88396438e-3f, t, 2.42546219e-2f);
+        r = metal::fma(r, s, u);
+        r = metal::fma(r, t, -1.06777877e-1f);
+        r = metal::fma(r, t, -6.34846687e-1f);
+        r = metal::fma(r, t, -1.28717512e-1f);
+        r = metal::fma(r, t, -t);
+        r = -vit_mlx_expm1f(r);
+        r = metal::copysign(r, a);
+    } else {
+        r = -5.96761703e-4f;
+        r = metal::fma(r, s, 4.99119423e-3f);
+        r = metal::fma(r, s, -2.67681349e-2f);
+        r = metal::fma(r, s, 1.12819925e-1f);
+        r = metal::fma(r, s, -3.76125336e-1f);
+        r = metal::fma(r, s, 1.28379166e-1f);
+        r = metal::fma(r, a, a);
+    }
+    return r;
+}
+
+// MLX nn.gelu on fp16: x * (1 + erf(x * half(1/sqrt(2)))) / 2 in fp16 ops
+static inline half vit_gelu_erf_half(half xh) {
+    half inv_sqrt2 = half(0.70710678118654752440f);
+    half arg = vit_hmul(xh, inv_sqrt2);
+    half erfh = half(vit_mlx_erf(float(arg)));
+    half t = vit_hadd(half(1.0f), erfh);
+    half p = vit_hmul(xh, t);
+    return vit_hmul(p, half(0.5f));
+}
+
+// ---------------------------------------------------------------------------
+// 1. General FP16 MPP GEMM: C[M,N] = A[M,K] * B[N,K]^T (+ bias / activation / pos)
+//    A: [M_pad, K] row-major half, B: [N, K] row-major half, C: [M_pad, N] half.
+//    BM=128, BN=64, BK=128, execution_simdgroups<4> (128 threads).
+//    Grid = (N/64, ceil(M/128), 1).
+// ---------------------------------------------------------------------------
+kernel void gemm_f16(
+    device const half* A    [[buffer(0)]],
+    device const half* B    [[buffer(1)]],
+    device const half* bias [[buffer(2)]],
+    device const half* pos  [[buffer(3)]],
+    device half*       C    [[buffer(4)]],
+    constant GemmParams& p  [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    constexpr int BM = 64;
+    constexpr int BN = 128;
+    constexpr int BK = 256;
+    const int m0 = int(tgid.y * uint(BM));
+    const int n0 = int(tgid.x * uint(BN));
+    if (m0 >= int(p.M) || n0 >= int(p.N)) return;
+
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(A),
+        dextents<int32_t, 2>(int(p.K), int(p.M_pad)));
+    auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(B),
+        dextents<int32_t, 2>(int(p.K), int(p.N)));
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto mA0 = tA.slice(0, m0);
+    auto mB0 = tB.slice(0, n0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), float>();
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+
+    const uint K = p.K;
+    for (uint k = 0u; k < K; k += uint(BK)) {
+        auto mA = tA.slice(int(k), m0);
+        auto mB = tB.slice(int(k), n0);
+        op.run(mA, mB, acc);
+    }
+
+    const uint flags = p.flags;
+    const bool has_bias = (flags & GEMM_FLAG_BIAS) != 0u;
+    const bool gelu_tanh = (flags & GEMM_FLAG_GELU_TANH) != 0u;
+    const bool gelu_erf = (flags & GEMM_FLAG_GELU_ERF) != 0u;
+    const bool add_pos = (flags & GEMM_FLAG_POS) != 0u;
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto idx = acc.get_multidimensional_index(i);
+            const uint n = uint(n0) + uint(idx[0]);
+            const uint m = uint(m0) + uint(idx[1]);
+            if (m < p.M && n < p.N) {
+                float v = acc[i];
+                if (has_bias) v += float(bias[n]);
+                half hv = half(v);
+                if (add_pos) {
+                    half ph = pos[ulong(m) * ulong(p.N) + ulong(n)];
+                    hv = vit_hadd(hv, ph);
+                }
+                if (gelu_tanh) hv = vit_gelu_tanh_half(hv);
+                else if (gelu_erf) hv = vit_gelu_erf_half(hv);
+                C[ulong(m) * ulong(p.N) + ulong(n)] = hv;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. LayerNorm over hidden=768 (eps=1e-6). 256 threads / row, 3 elems each.
+//    PACK4=0: y[row, col] (stride 768)
+//    PACK4=1: writes LN(row) into the contiguous merged layout [rows/4, 3072]
+//             at (row/4)*3072 + (row%4)*768 + col.
+// ---------------------------------------------------------------------------
+struct LnParams {
+    uint M;    // number of patch rows
+    uint pad0;
+    float eps;
+    uint pad1;
+};
+
+static inline void ln_reduce256(threadgroup float* sh, uint tid, uint lane, uint sg, float v) {
+    v = simd_sum(v);
+    if (lane == 0u) sh[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float s = sh[0] + sh[1] + sh[2] + sh[3] + sh[4] + sh[5] + sh[6] + sh[7];
+        sh[8] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <bool PACK4>
+static inline void layernorm_impl(
+    device const half* x,
+    device const half* w,
+    device const half* b,
+    device half* y,
+    constant LnParams& p,
+    threadgroup float* sh,
+    uint row,
+    uint tid,
+    uint lane,
+    uint sg
+) {
+    if (row >= p.M) return;
+    const uint K = 768u;
+    const ulong base = ulong(row) * ulong(K);
+    float v0 = float(x[base + tid]);
+    float v1 = float(x[base + tid + 256u]);
+    float v2 = float(x[base + tid + 512u]);
+
+    ln_reduce256(sh, tid, lane, sg, v0 + v1 + v2);
+    const float mean = sh[8] * (1.0f / float(K));
+
+    float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean;
+    ln_reduce256(sh, tid, lane, sg, d0 * d0 + d1 * d1 + d2 * d2);
+    const float var = sh[8] * (1.0f / float(K));
+    const float inv = rsqrt(var + p.eps);
+
+    ulong out_base;
+    if (PACK4) {
+        out_base = ulong(row >> 2) * 3072ul + ulong(row & 3u) * 768ul;
+    } else {
+        out_base = base;
+    }
+    const uint i0 = tid, i1 = tid + 256u, i2 = tid + 512u;
+    const half n0 = half(d0 * inv);
+    const half n1 = half(d1 * inv);
+    const half n2 = half(d2 * inv);
+    y[out_base + i0] = half(float(n0) * float(w[i0]) + float(b[i0]));
+    y[out_base + i1] = half(float(n1) * float(w[i1]) + float(b[i1]));
+    y[out_base + i2] = half(float(n2) * float(w[i2]) + float(b[i2]));
+}
+
+kernel void layernorm_f16(
+    device const half* x [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device const half* b [[buffer(2)]],
+    device half*       y [[buffer(3)]],
+    constant LnParams& p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sh[9];
+    layernorm_impl<false>(x, w, b, y, p, sh, row, tid, lane, sg);
+}
+
+kernel void layernorm_pack4_f16(
+    device const half* x [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device const half* b [[buffer(2)]],
+    device half*       y [[buffer(3)]],
+    constant LnParams& p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float sh[9];
+    layernorm_impl<true>(x, w, b, y, p, sh, row, tid, lane, sg);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Residual add: y = half(float(a) + float(b)), total = rows*768 elements.
+// ---------------------------------------------------------------------------
+struct ElemParams {
+    uint total;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+kernel void residual_add_f16(
+    device const half* a [[buffer(0)]],
+    device const half* b [[buffer(1)]],
+    device half*       y [[buffer(2)]],
+    constant ElemParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.total) return;
+    y[gid] = half(float(a[gid]) + float(b[gid]));
+}
+
+// ---------------------------------------------------------------------------
+// 4. QKV -> RoPE(Q,K) + head-major Q/K/V layout.
+//    qkv: [N_pad, 2304] = [N, 3, 12, 64] (q offset 0, k 768, v 1536)
+//    cos/sin: [N, 64] float32 (emb = concat(rotary, rotary))
+//    Q,K,V: [12, N_pad, 64] head-major token-major; padded tokens zeroed.
+// ---------------------------------------------------------------------------
+struct RopeParams {
+    uint N;
+    uint N_pad;
+    uint pad0;
+    uint pad1;
+};
+
+kernel void rope_layout_f16(
+    device const half*  qkv [[buffer(0)]],
+    device const float* cos [[buffer(1)]],
+    device const float* sin [[buffer(2)]],
+    device half*        Q   [[buffer(3)]],
+    device half*        K   [[buffer(4)]],
+    device half*        V   [[buffer(5)]],
+    constant RopeParams& p  [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint total = 12u * p.N_pad * 64u;
+    if (gid >= total) return;
+    const uint d = gid & 63u;
+    const uint token_head = gid >> 6;
+    const uint n = token_head % p.N_pad;
+    const uint h = token_head / p.N_pad;
+    if (n >= p.N) {
+        Q[gid] = 0.0h;
+        K[gid] = 0.0h;
+        V[gid] = 0.0h;
+        return;
+    }
+    const ulong qkv_off = ulong(n) * 2304ul + ulong(h) * 64ul;
+    const uint dr = (d < 32u) ? (d + 32u) : (d - 32u);
+    const float sgn = (d < 32u) ? -1.0f : 1.0f;
+    const float c = cos[ulong(n) * 64ul + ulong(d)];
+    const float s = sin[ulong(n) * 64ul + ulong(d)];
+
+    const float qd = float(qkv[qkv_off + d]);
+    const float qr = float(qkv[qkv_off + dr]);
+    const float kd = float(qkv[qkv_off + 768ul + d]);
+    const float kr = float(qkv[qkv_off + 768ul + dr]);
+
+    Q[gid] = half(qd * c + sgn * qr * s);
+    K[gid] = half(kd * c + sgn * kr * s);
+    V[gid] = qkv[qkv_off + 1536ul + d];
+}
+
+// ---------------------------------------------------------------------------
+// 5. Fused non-causal ViT FlashAttention (12 heads, hd=64) via MPP tiles.
+//    Q,K,V: [12, N_pad, 64] half head-major, token-major contiguous.
+//    O: [N_pad, 768] half row-major token-major (head concatenated).
+//    BQ=32 query rows / TG, BK=128 keys / tile, 4 simdgroups (128 threads).
+//    Grid = (ceil(N/32), 12, 1).
+// ---------------------------------------------------------------------------
+struct AttnParams {
+    uint N;
+    uint N_pad;
+    float scale_log2e;
+    uint pad0;
+};
+
+#define VIT_ATTN_BQ 32
+#define VIT_ATTN_BK 128
+#define VIT_ATTN_STRIDE 136
+
+kernel void vit_attn_f16(
+    device const half* Q [[buffer(0)]],
+    device const half* K [[buffer(1)]],
+    device const half* V [[buffer(2)]],
+    device half*       O [[buffer(3)]],
+    constant AttnParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    constexpr int BQ = VIT_ATTN_BQ;
+    constexpr int BK = VIT_ATTN_BK;
+    constexpr int STRIDE = VIT_ATTN_STRIDE;
+    constexpr int LANE_COLS = BK / 4;
+    constexpr int VEC4 = LANE_COLS / 4;
+    const uint h = tgid.y;
+    const uint m0 = tgid.x * uint(BQ);
+    if (h >= 12u || m0 >= p.N) return;
+    const uint jn = min(uint(BQ), p.N - m0);
+    const float scale_log2e = p.scale_log2e;
+
+    threadgroup float s_tg[BQ * STRIDE];   // scores, then P in place
+    threadgroup float alpha_tg[BQ];
+    threadgroup float invl_tg[BQ];
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        BQ, BK, 64, false, true, true,
+        matmul2d_descriptor::mode::multiply);
+    matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+    constexpr auto desc_pv = matmul2d_descriptor(
+        BQ, 64, BK, false, false, true,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_pv, execution_simdgroups<4>> op_pv;
+
+    const ulong head_off = ulong(h) * ulong(p.N_pad) * 64ul;
+    const ulong q_off = head_off + ulong(m0) * 64ul;
+
+    auto tQ = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(Q) + q_off,
+        dextents<int32_t, 2>(64, BQ),
+        metal::array<int32_t, 2>{1, 64});
+    auto tK0 = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device half*>(K) + head_off,
+        dextents<int32_t, 2>(64, BK),
+        metal::array<int32_t, 2>{1, 64});
+    auto tP = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(
+        s_tg, dextents<int32_t, 2>(BK, BQ),
+        metal::array<int32_t, 2>{1, STRIDE});
+
+    auto s_acc = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK0), float>();
+    auto o_acc = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tK0), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < o_acc.get_capacity(); ++i) {
+        if (o_acc.is_valid_element(i)) o_acc[i] = 0.0f;
+    }
+
+    const uint row = tid >> 2;
+    const uint sub = tid & 3u;
+    const uint col0 = sub * uint(LANE_COLS);
+    const bool row_valid = (row < jn);
+    float m_run = -INFINITY;
+    float l_run = 0.0f;
+    const uint sbase = row * uint(STRIDE) + col0;
+
+    const uint n_tiles = p.N_pad / uint(BK);
+    for (uint ti = 0u; ti < n_tiles; ++ti) {
+        const uint tb = ti * uint(BK);
+        auto tK = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+            const_cast<device half*>(K) + head_off + ulong(tb) * 64ul,
+            dextents<int32_t, 2>(64, BK),
+            metal::array<int32_t, 2>{1, 64});
+        op_qk.run(tQ, tK, s_acc);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
+            if (s_acc.is_valid_element(i)) {
+                auto idx = s_acc.get_multidimensional_index(i);
+                s_tg[uint(idx[1]) * uint(STRIDE) + uint(idx[0])] = s_acc[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float sc[LANE_COLS];
+        float lmax = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < uint(VEC4); ++k) {
+            const float4 v4 = *reinterpret_cast<threadgroup const float4*>(&s_tg[sbase + 4u * k]);
+            const float vv[4] = {v4.x, v4.y, v4.z, v4.w};
+            #pragma clang loop unroll(full)
+            for (uint q = 0u; q < 4u; ++q) {
+                const uint j = 4u * k + q;
+                const uint t = tb + col0 + j;
+                const bool valid = row_valid && (t < p.N);
+                const float v = vv[q] * scale_log2e;
+                sc[j] = valid ? v : -INFINITY;
+                lmax = max(lmax, sc[j]);
+            }
+        }
+        lmax = max(lmax, simd_shuffle_xor(lmax, 1u));
+        lmax = max(lmax, simd_shuffle_xor(lmax, 2u));
+        const float new_m = max(m_run, lmax);
+        const bool any_valid = (new_m > -INFINITY);
+        const float alpha = (any_valid && m_run > -INFINITY) ? exp2(m_run - new_m) : 0.0f;
+        float lsum = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < uint(LANE_COLS); ++j) {
+            const float pj = (any_valid && sc[j] > -INFINITY) ? exp2(sc[j] - new_m) : 0.0f;
+            lsum += pj;
+            sc[j] = pj;
+        }
+        lsum += simd_shuffle_xor(lsum, 1u);
+        lsum += simd_shuffle_xor(lsum, 2u);
+        l_run = l_run * alpha + lsum;
+        m_run = new_m;
+        if (sub == 0u) alpha_tg[row] = alpha;
+        // P written back in place over the scores (same lane owns the same columns).
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < uint(VEC4); ++k) {
+            *reinterpret_cast<threadgroup float4*>(&s_tg[sbase + 4u * k]) =
+                float4(sc[4u * k + 0u], sc[4u * k + 1u], sc[4u * k + 2u], sc[4u * k + 3u]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint16_t i = 0; i < o_acc.get_capacity(); ++i) {
+            if (o_acc.is_valid_element(i)) {
+                auto idx = o_acc.get_multidimensional_index(i);
+                o_acc[i] *= alpha_tg[uint(idx[1])];
+            }
+        }
+        auto tV = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+            const_cast<device half*>(V) + head_off + ulong(tb) * 64ul,
+            dextents<int32_t, 2>(64, BK),
+            metal::array<int32_t, 2>{1, 64});
+        op_pv.run(tP, tV, o_acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sub == 0u) invl_tg[row] = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < o_acc.get_capacity(); ++i) {
+        if (o_acc.is_valid_element(i)) {
+            auto idx = o_acc.get_multidimensional_index(i);
+            const uint d = uint(idx[0]);
+            const uint r = uint(idx[1]);
+            if (r < jn) {
+                const uint m = m0 + r;
+                O[ulong(m) * 768ul + ulong(h) * 64ul + ulong(d)] = half(o_acc[i] * invl_tg[r]);
+            }
+        }
+    }
+}
