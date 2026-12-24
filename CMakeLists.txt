@@ -58,13 +58,13 @@ endforeach()
 # Source discovery: tolerate .mm/.cpp variants and partially-integrated trees.
 # Required planned files:
 #   core (preproc + engines): src/tokenizer.cpp src/layout.cpp src/preprocess.cpp
-#       src/weights.cpp src/image_preproc.{mm,cpp} src/vision_engine.{mm,cpp}
-#       src/text_engine.{mm,cpp}
+#       src/weights.cpp src/vision_engine.mm src/text_engine.mm (+ Track1 helpers)
 #   server-only: src/main.cpp src/ws_server.cpp src/msgpack.cpp
 set(DEXTER_CORE_SOURCES "")
 set(DEXTER_CORE_MISSING "")
 
-foreach(f src/tokenizer.cpp src/layout.cpp src/preprocess.cpp src/weights.cpp)
+foreach(f src/tokenizer.cpp src/layout.cpp src/preprocess.cpp src/weights.cpp
+          src/jpeg_decode.cpp src/json.cpp)
   if(EXISTS "${CMAKE_SOURCE_DIR}/${f}")
     list(APPEND DEXTER_CORE_SOURCES "${f}")
   else()
@@ -72,7 +72,7 @@ foreach(f src/tokenizer.cpp src/layout.cpp src/preprocess.cpp src/weights.cpp)
   endif()
 endforeach()
 
-foreach(mod image_preproc vision_engine text_engine)
+foreach(mod vision_engine text_engine)
   if(EXISTS "${CMAKE_SOURCE_DIR}/src/${mod}.mm")
     list(APPEND DEXTER_CORE_SOURCES "src/${mod}.mm")
   elseif(EXISTS "${CMAKE_SOURCE_DIR}/src/${mod}.cpp")
@@ -82,25 +82,41 @@ foreach(mod image_preproc vision_engine text_engine)
   endif()
 endforeach()
 
+# Track 3 embeds shaders/text_backbone.metal into build/text_backbone_metal.inc.
+set(DEXTER_TEXT_SHADER_INC "${CMAKE_BINARY_DIR}/text_backbone_metal.inc")
+add_custom_command(
+  OUTPUT "${DEXTER_TEXT_SHADER_INC}"
+  COMMAND python3 "${CMAKE_SOURCE_DIR}/scripts/embed_shader.py"
+          "${CMAKE_SOURCE_DIR}/shaders/text_backbone.metal" "${DEXTER_TEXT_SHADER_INC}"
+  DEPENDS "${CMAKE_SOURCE_DIR}/shaders/text_backbone.metal"
+          "${CMAKE_SOURCE_DIR}/scripts/embed_shader.py"
+  COMMENT "Embedding text_backbone.metal")
+add_custom_target(dexter_text_shader_inc DEPENDS "${DEXTER_TEXT_SHADER_INC}")
+
 if(DEXTER_CORE_MISSING)
   message(STATUS "dexter: core sources not present yet: ${DEXTER_CORE_MISSING}")
 else()
   message(STATUS "dexter: core sources: ${DEXTER_CORE_SOURCES}")
 endif()
 
+find_package(Threads REQUIRED)
+
 function(dexter_configure_target target)
   target_include_directories(${target} PRIVATE
     "${CMAKE_SOURCE_DIR}/include"
     "${CMAKE_SOURCE_DIR}"
+    "${CMAKE_SOURCE_DIR}/third_party"
+    "${CMAKE_BINARY_DIR}"
     ${DEXTER_MPP_INCLUDE_DIR})
   target_compile_options(${target} PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O2>
-    $<$<COMPILE_LANGUAGE:OBJCXX>:-O2 -fobjc-arc>
+    $<$<COMPILE_LANGUAGE:CXX>:-O2 -ffp-contract=off>
+    $<$<COMPILE_LANGUAGE:OBJCXX>:-O2 -fobjc-arc -ffp-contract=off>
     -fno-omit-frame-pointer)
   target_compile_definitions(${target} PRIVATE
     DEXTER_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     DEXTER_SHADER_DIR="${CMAKE_SOURCE_DIR}/shaders")
-  target_link_libraries(${target} PRIVATE ${DEXTER_FRAMEWORKS})
+  target_link_libraries(${target} PRIVATE ${DEXTER_FRAMEWORKS} Threads::Threads)
+  add_dependencies(${target} dexter_text_shader_inc)
   set_target_properties(${target} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
     BUILD_RPATH "")

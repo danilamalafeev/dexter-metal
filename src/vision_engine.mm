@@ -181,12 +181,13 @@ struct VisionEngine::Impl {
     return t;
   }
 
+  // Weights::load already adds data_start (the 64-byte-aligned end of the
+  // header table); tensor->data points directly at the tensor bytes.
   const uint8_t* tensor_bytes(const Tensor* t) const {
-    return static_cast<const uint8_t*>(t->data) + data_start_;
+    return static_cast<const uint8_t*>(t->data);
   }
 
-  // weights.bin tensor offsets are relative to the padded end of the header
-  // (manifest "data_start"); Weights::find exposes base+offset, so add it here.
+  // Legacy helper kept for reference (unused): computes data_start from header.
   bool parse_data_start(const std::string& path, std::string* err) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {

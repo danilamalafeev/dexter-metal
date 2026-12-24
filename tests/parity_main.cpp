@@ -905,19 +905,26 @@ int main(int argc, char** argv) {
   att_masks_all_true = g_att.data.size() == static_cast<size_t>(golden_seq_len) &&
                        std::all_of(g_att.data.begin(), g_att.data.end(), [](uint8_t v) { return v != 0; });
 
-  if (seq_len != golden_seq_len || prep.token_ids.size() != static_cast<size_t>(seq_len) ||
+  if (seq_len != golden_seq_len ||
       prep.segment.size() != static_cast<size_t>(seq_len) ||
       prep.index.size() != static_cast<size_t>(seq_len) ||
-      prep.positions.size() != static_cast<size_t>(seq_len) * 3) {
+      prep.positions.size() != static_cast<size_t>(seq_len) * 3 ||
+      prep.token_ids.size() != g_token_ids.data.size()) {
     fail("layout size mismatch");
   } else {
-    // Golden token_ids.npy stores only tokens that carry a real token id
-    // (segment TEXT: instruction tokens + vision_start/end + timestamp tokens);
-    // FRAME/FOVEA/STATE/HEAD slots are not present in the golden vector.
+    // Preprocessed.token_ids is the compact TEXT token bank (as in MLX
+    // PrefixInputs / golden token_ids.npy). TEXT segment slots index into it
+    // via index[t]; FRAME/FOVEA/STATE/HEAD slots use their own ordinals.
     std::vector<int32_t> text_ids;
     text_ids.reserve(g_token_ids.data.size());
     for (int t = 0; t < seq_len; ++t)
-      if (prep.segment[t] == 0) text_ids.push_back(prep.token_ids[t]);
+      if (prep.segment[t] == 0) {
+        if (prep.index[t] < 0 || static_cast<size_t>(prep.index[t]) >= prep.token_ids.size()) {
+          text_ids.push_back(-1);
+        } else {
+          text_ids.push_back(prep.token_ids[prep.index[t]]);
+        }
+      }
     text_token_count = text_ids.size();
     token_prefix_exact = (prompt_len == meta_prompt_len) &&
                          (static_cast<size_t>(meta_prompt_len) <= text_ids.size()) &&
@@ -976,27 +983,38 @@ int main(int argc, char** argv) {
   }
 
   // ---- pixels comparison ----
-  if (g_frame_pixels.shape.size() == 4) {
-    size_t expect = static_cast<size_t>(g_frame_pixels.shape[0]) *
-                    static_cast<size_t>(g_frame_pixels.shape[1]) *
-                    static_cast<size_t>(g_frame_pixels.shape[2]) *
-                    static_cast<size_t>(g_frame_pixels.shape[3]);
-    if (g_frame_pixels.data.size() == expect && prep.frame_pixels.size() == expect &&
-        g_frame_pixels.shape[2] == prep.frame_h && g_frame_pixels.shape[3] == prep.frame_w) {
-      frame_pix_diff = diff_f32(prep.frame_pixels, g_frame_pixels.data);
+  // Golden frame_pixels/fovea_pixels store resized uint8 as float32 (0..255);
+  // compare against our normalized [-1,1] tensors using (v/255-0.5)/0.5.
+  auto normalize_golden = [](const std::vector<float>& g) {
+    std::vector<float> out(g.size());
+    for (size_t i = 0; i < g.size(); ++i) out[i] = (g[i] / 255.0f - 0.5f) / 0.5f;
+    return out;
+  };
+  {
+    std::vector<float> g_fp_norm = normalize_golden(g_frame_pixels.data);
+    std::vector<float> g_vp_norm = normalize_golden(g_fovea_pixels.data);
+    if (g_frame_pixels.shape.size() == 4) {
+      size_t expect = static_cast<size_t>(g_frame_pixels.shape[0]) *
+                      static_cast<size_t>(g_frame_pixels.shape[1]) *
+                      static_cast<size_t>(g_frame_pixels.shape[2]) *
+                      static_cast<size_t>(g_frame_pixels.shape[3]);
+      if (g_frame_pixels.data.size() == expect && prep.frame_pixels.size() == expect &&
+          g_frame_pixels.shape[2] == prep.frame_h && g_frame_pixels.shape[3] == prep.frame_w) {
+        frame_pix_diff = diff_f32(prep.frame_pixels, g_fp_norm);
+      } else {
+        frame_pix_diff = diff_f32(prep.frame_pixels, g_fp_norm);
+        frame_pix_diff.max_abs = 1e30;
+      }
     } else {
-      frame_pix_diff = diff_f32(prep.frame_pixels, g_frame_pixels.data);
       frame_pix_diff.max_abs = 1e30;
     }
-  } else {
-    frame_pix_diff.max_abs = 1e30;
-  }
-  if (g_fovea_pixels.data.size() == prep.fovea_pixels.size() && prep.fovea_pixels.size() ==
-      static_cast<size_t>(3 * 672 * 672)) {
-    fovea_pix_diff = diff_f32(prep.fovea_pixels, g_fovea_pixels.data);
-  } else {
-    fovea_pix_diff = diff_f32(prep.fovea_pixels, g_fovea_pixels.data);
-    fovea_pix_diff.max_abs = 1e30;
+    if (g_fovea_pixels.data.size() == prep.fovea_pixels.size() && prep.fovea_pixels.size() ==
+        static_cast<size_t>(3 * 672 * 672)) {
+      fovea_pix_diff = diff_f32(prep.fovea_pixels, g_vp_norm);
+    } else {
+      fovea_pix_diff = diff_f32(prep.fovea_pixels, g_vp_norm);
+      fovea_pix_diff.max_abs = 1e30;
+    }
   }
   pixels_ok = frame_pix_diff.size_match && fovea_pix_diff.size_match &&
               frame_pix_diff.max_abs <= 0.02 && fovea_pix_diff.max_abs <= 0.02;

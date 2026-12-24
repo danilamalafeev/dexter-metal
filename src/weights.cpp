@@ -58,6 +58,14 @@ bool Weights::load(const std::string& path, std::string* err) {
     return false;
   }
   tensors_.reserve(n);
+  struct Pending {
+    std::string name;
+    Tensor t;
+    uint64_t off;
+    uint64_t nbytes;
+  };
+  std::vector<Pending> entries;
+  entries.reserve(n);
   for (uint32_t i = 0; i < n; ++i) {
     uint32_t name_len = 0;
     if (!rd32(name_len) || pos + name_len > size_) {
@@ -82,13 +90,18 @@ bool Weights::load(const std::string& path, std::string* err) {
       if (err) *err = "truncated weights entry";
       return false;
     }
-    if (off + nbytes > size_) {
-      if (err) *err = "weights entry out of range: " + name;
+    t.is_fp32 = (dtype == 0);
+    entries.push_back({std::move(name), std::move(t), off, nbytes});
+  }
+  // Data section starts at the 64-byte-aligned end of the header table.
+  const size_t data_start = (pos + 63) & ~size_t(63);
+  for (auto& e : entries) {
+    if (data_start + e.off + e.nbytes > size_) {
+      if (err) *err = "weights entry out of range: " + e.name;
       return false;
     }
-    t.is_fp32 = (dtype == 0);
-    t.data = base + off;
-    tensors_.emplace(std::move(name), std::move(t));
+    e.t.data = base + data_start + e.off;
+    tensors_.emplace(std::move(e.name), std::move(e.t));
   }
   return true;
 }
