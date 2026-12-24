@@ -414,16 +414,21 @@ int main(int argc, char** argv) {
       double mean = 0;
       for (double x : v) mean += x;
       mean /= double(v.size());
-      return std::tuple<double, double, double>(mean, v[v.size() / 2], v[0]);
+      size_t i50 = v.size() / 2;
+      size_t i95 = (size_t)std::ceil(0.95 * double(v.size())) - 1;
+      if (i95 >= v.size()) i95 = v.size() - 1;
+      return std::tuple<double, double, double, double>(mean, v[i50], v[i95], v[0]);
     };
     auto fs = stats(ft);
     auto vs = stats(vt);
-    std::printf("BENCH iters=%d frame_mean=%.2fms frame_med=%.2fms frame_min=%.2fms "
-                "fovea_mean=%.2fms fovea_med=%.2fms fovea_min=%.2fms "
-                "total_mean=%.2fms total_min=%.2fms\n",
-                bench_iters, std::get<0>(fs), std::get<1>(fs), std::get<2>(fs),
-                std::get<0>(vs), std::get<1>(vs), std::get<2>(vs),
-                std::get<0>(fs) + std::get<0>(vs), std::get<2>(fs) + std::get<2>(vs));
+    std::printf("BENCH iters=%d frame_mean=%.2fms frame_med=%.2fms frame_p50=%.2fms frame_p95=%.2fms "
+                "frame_min=%.2fms fovea_mean=%.2fms fovea_med=%.2fms fovea_p50=%.2fms "
+                "fovea_p95=%.2fms fovea_min=%.2fms total_mean=%.2fms total_p50=%.2fms "
+                "total_p95=%.2fms total_min=%.2fms\n",
+                bench_iters, std::get<0>(fs), std::get<1>(fs), std::get<1>(fs), std::get<2>(fs),
+                std::get<3>(fs), std::get<0>(vs), std::get<1>(vs), std::get<1>(vs), std::get<2>(vs),
+                std::get<3>(vs), std::get<0>(fs) + std::get<0>(vs), std::get<1>(fs) + std::get<1>(vs),
+                std::get<2>(fs) + std::get<2>(vs), std::get<3>(fs) + std::get<3>(vs));
   }
 
   return failures == 0 ? 0 : 1;

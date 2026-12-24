@@ -47,6 +47,16 @@ static inline half vit_gelu_tanh_half(half xh) {
     return vit_hmul(vit_hmul(half(0.5f), xh), u);
 }
 
+// Fast float tanh-GELU for the INT8 path (same formula/semantics; avoids
+// per-op fp16 round-trips and the slow precise half tanh).
+static inline half vit_gelu_tanh_fast_half(half xh) {
+    float xf = float(xh);
+    float t = metal::clamp(xf, -10.0f, 10.0f);
+    float z = 0.7978845608028654f * (t + 0.044715f * t * t * t);
+    float u = 1.0f + metal::tanh(z);
+    return half(0.5f * xf * u);
+}
+
 // MLX erf approximation (erf.h + expm1f.h, max error <1 ulp)
 static inline float vit_mlx_expm1f_scaled_unchecked(float a, float b) {
     float f, j, r, s, t, u, v, x, y;
@@ -370,6 +380,54 @@ kernel void rope_layout_f16(
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Paired RoPE + head layout: processes d and d+32 together (since
+//     cos/sin repeat with period 32) to halve qkv/cos/sin loads.
+// ---------------------------------------------------------------------------
+kernel void rope_layout_pair_f16(
+    device const half*  qkv [[buffer(0)]],
+    device const float* cos [[buffer(1)]],
+    device const float* sin [[buffer(2)]],
+    device half*        Q   [[buffer(3)]],
+    device half*        K   [[buffer(4)]],
+    device half*        V   [[buffer(5)]],
+    constant RopeParams& p  [[buffer(6)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint total = 12u * p.N_pad * 32u;
+    if (gid >= total) return;
+    const uint d = gid & 31u;
+    const uint token_head = gid >> 5;
+    const uint n = token_head % p.N_pad;
+    const uint h = token_head / p.N_pad;
+    const ulong base = ulong(token_head) * 64ul;
+    const uint dr = d + 32u;
+    if (n >= p.N) {
+        Q[base + d] = 0.0h;
+        Q[base + dr] = 0.0h;
+        K[base + d] = 0.0h;
+        K[base + dr] = 0.0h;
+        V[base + d] = 0.0h;
+        V[base + dr] = 0.0h;
+        return;
+    }
+    const ulong qkv_off = ulong(n) * 2304ul + ulong(h) * 64ul;
+    const float c = cos[ulong(n) * 64ul + ulong(d)];
+    const float s = sin[ulong(n) * 64ul + ulong(d)];
+
+    const float q0 = float(qkv[qkv_off + d]);
+    const float q1 = float(qkv[qkv_off + dr]);
+    const float k0 = float(qkv[qkv_off + 768ul + d]);
+    const float k1 = float(qkv[qkv_off + 768ul + dr]);
+
+    Q[base + d] = half(q0 * c - q1 * s);
+    Q[base + dr] = half(q1 * c + q0 * s);
+    K[base + d] = half(k0 * c - k1 * s);
+    K[base + dr] = half(k1 * c + k0 * s);
+    V[base + d] = qkv[qkv_off + 1536ul + d];
+    V[base + dr] = qkv[qkv_off + 1536ul + dr];
+}
+
+// ---------------------------------------------------------------------------
 // 5. Fused non-causal ViT FlashAttention (12 heads, hd=64) via MPP tiles.
 //    Q,K,V: [12, N_pad, 64] half head-major, token-major contiguous.
 //    O: [N_pad, 768] half row-major token-major (head concatenated).
@@ -437,6 +495,30 @@ kernel void vit_attn_f16(
 
     auto s_acc = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK0), float>();
     auto o_acc = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tK0), float>();
+
+    // Precompute the cooperative-tensor index maps once per thread; the
+    // mapping is identical for every key tile, so the hot loop avoids
+    // repeated get_multidimensional_index() index decoding.
+    uint16_t s_off[64];
+    uint16_t o_row[32];
+    uint16_t o_col[32];
+    const uint16_t scap = s_acc.get_capacity();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < 64; ++i) {
+        if (i < scap) {
+            auto idx = s_acc.get_multidimensional_index(i);
+            s_off[i] = uint16_t(uint(idx[1]) * uint(STRIDE) + uint(idx[0]));
+        }
+    }
+    const uint16_t ocap = o_acc.get_capacity();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < 32; ++i) {
+        if (i < ocap) {
+            auto idx = o_acc.get_multidimensional_index(i);
+            o_row[i] = uint16_t(idx[1]);
+            o_col[i] = uint16_t(idx[0]);
+        }
+    }
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < o_acc.get_capacity(); ++i) {
         if (o_acc.is_valid_element(i)) o_acc[i] = 0.0f;
@@ -460,28 +542,40 @@ kernel void vit_attn_f16(
         op_qk.run(tQ, tK, s_acc);
 
         #pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < s_acc.get_capacity(); ++i) {
-            if (s_acc.is_valid_element(i)) {
-                auto idx = s_acc.get_multidimensional_index(i);
-                s_tg[uint(idx[1]) * uint(STRIDE) + uint(idx[0])] = s_acc[i];
-            }
+        for (uint16_t i = 0; i < scap; ++i) {
+            if (s_acc.is_valid_element(i)) s_tg[s_off[i]] = s_acc[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float sc[LANE_COLS];
         float lmax = -INFINITY;
-        #pragma clang loop unroll(full)
-        for (uint k = 0u; k < uint(VEC4); ++k) {
-            const float4 v4 = *reinterpret_cast<threadgroup const float4*>(&s_tg[sbase + 4u * k]);
-            const float vv[4] = {v4.x, v4.y, v4.z, v4.w};
+        const bool full_keys = (tb + uint(BK) <= p.N);
+        if (row_valid && full_keys) {
             #pragma clang loop unroll(full)
-            for (uint q = 0u; q < 4u; ++q) {
-                const uint j = 4u * k + q;
-                const uint t = tb + col0 + j;
-                const bool valid = row_valid && (t < p.N);
-                const float v = vv[q] * scale_log2e;
-                sc[j] = valid ? v : -INFINITY;
-                lmax = max(lmax, sc[j]);
+            for (uint k = 0u; k < uint(VEC4); ++k) {
+                const float4 v4 = *reinterpret_cast<threadgroup const float4*>(&s_tg[sbase + 4u * k]);
+                const float vv[4] = {v4.x, v4.y, v4.z, v4.w};
+                #pragma clang loop unroll(full)
+                for (uint q = 0u; q < 4u; ++q) {
+                    const uint j = 4u * k + q;
+                    sc[j] = vv[q] * scale_log2e;
+                    lmax = max(lmax, sc[j]);
+                }
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < uint(VEC4); ++k) {
+                const float4 v4 = *reinterpret_cast<threadgroup const float4*>(&s_tg[sbase + 4u * k]);
+                const float vv[4] = {v4.x, v4.y, v4.z, v4.w};
+                #pragma clang loop unroll(full)
+                for (uint q = 0u; q < 4u; ++q) {
+                    const uint j = 4u * k + q;
+                    const uint t = tb + col0 + j;
+                    const bool valid = row_valid && (t < p.N);
+                    const float v = vv[q] * scale_log2e;
+                    sc[j] = valid ? v : -INFINITY;
+                    lmax = max(lmax, sc[j]);
+                }
             }
         }
         lmax = max(lmax, simd_shuffle_xor(lmax, 1u));
@@ -490,11 +584,20 @@ kernel void vit_attn_f16(
         const bool any_valid = (new_m > -INFINITY);
         const float alpha = (any_valid && m_run > -INFINITY) ? exp2(m_run - new_m) : 0.0f;
         float lsum = 0.0f;
-        #pragma clang loop unroll(full)
-        for (uint j = 0u; j < uint(LANE_COLS); ++j) {
-            const float pj = (any_valid && sc[j] > -INFINITY) ? exp2(sc[j] - new_m) : 0.0f;
-            lsum += pj;
-            sc[j] = pj;
+        if (row_valid && full_keys) {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < uint(LANE_COLS); ++j) {
+                const float pj = exp2(sc[j] - new_m);
+                lsum += pj;
+                sc[j] = pj;
+            }
+        } else {
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < uint(LANE_COLS); ++j) {
+                const float pj = (any_valid && sc[j] > -INFINITY) ? exp2(sc[j] - new_m) : 0.0f;
+                lsum += pj;
+                sc[j] = pj;
+            }
         }
         lsum += simd_shuffle_xor(lsum, 1u);
         lsum += simd_shuffle_xor(lsum, 2u);
@@ -510,11 +613,8 @@ kernel void vit_attn_f16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         #pragma clang loop unroll(full)
-        for (uint16_t i = 0; i < o_acc.get_capacity(); ++i) {
-            if (o_acc.is_valid_element(i)) {
-                auto idx = o_acc.get_multidimensional_index(i);
-                o_acc[i] *= alpha_tg[uint(idx[1])];
-            }
+        for (uint16_t i = 0; i < ocap; ++i) {
+            if (o_acc.is_valid_element(i)) o_acc[i] *= alpha_tg[o_row[i]];
         }
         auto tV = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
             const_cast<device half*>(V) + head_off + ulong(tb) * 64ul,
@@ -527,15 +627,450 @@ kernel void vit_attn_f16(
     if (sub == 0u) invl_tg[row] = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < o_acc.get_capacity(); ++i) {
+    for (uint16_t i = 0; i < ocap; ++i) {
         if (o_acc.is_valid_element(i)) {
-            auto idx = o_acc.get_multidimensional_index(i);
-            const uint d = uint(idx[0]);
-            const uint r = uint(idx[1]);
+            const uint d = o_col[i];
+            const uint r = o_row[i];
             if (r < jn) {
                 const uint m = m0 + r;
-                O[ulong(m) * 768ul + ulong(h) * 64ul + ulong(d)] = half(o_acc[i] * invl_tg[r]);
+                O[ulong(m) * 768ul + ulong(d) + ulong(h) * 64ul] = half(o_acc[i] * invl_tg[r]);
             }
         }
     }
 }
+
+// ===========================================================================
+// INT8 W8A8 path (Phase 2) — per-output-row weights + per-row dynamic
+// activation quantization. All activation values are first materialized as
+// half (matching the FP16 path), then quantized symmetrically to [-127, 127]:
+//   scale = max|row| / 127   (float32),  q = clamp(rint(x / scale), -127,127)
+// ===========================================================================
+struct QuantParams {
+    uint M;  // rows
+    uint K;  // row length (multiple of 256)
+    uint pad0;
+    uint pad1;
+};
+
+static inline void max_reduce256(threadgroup float* sh, uint tid, uint lane, uint sg, float v) {
+    v = simd_max(v);
+    if (lane == 0u) sh[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float s = sh[0];
+        #pragma clang loop unroll(full)
+        for (uint i = 1u; i < 8u; ++i) s = max(s, sh[i]);
+        sh[8] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline int8_t vit_quant_i8(float v, float inv_scale) {
+    float q = clamp(rint(v * inv_scale), -127.0f, 127.0f);
+    return int8_t(int(q));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Standalone per-row symmetric INT8 quantization:
+//    X half [M,K] -> Xq int8 [M,K] + x_scale float [M]. Grid=(M,1,1), TG=256.
+// ---------------------------------------------------------------------------
+kernel void quantize_row_i8(
+    device const half*   X      [[buffer(0)]],
+    device int8_t*       Xq     [[buffer(1)]],
+    device float*        xscale [[buffer(2)]],
+    constant QuantParams& p     [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= p.M) return;
+    threadgroup float sh[9];
+    const uint K = p.K;
+    device const half* xr = X + ulong(row) * ulong(K);
+    device int8_t* qr = Xq + ulong(row) * ulong(K);
+    float lmax = 0.0f;
+    const uint nvec = K >> 2;  // K is a multiple of 256 in all vision layers
+    device const half4* x4 = reinterpret_cast<device const half4*>(xr);
+    for (uint i = tid; i < nvec; i += 256u) {
+        const half4 h = x4[i];
+        const float a0 = fabs(float(h.x)), a1 = fabs(float(h.y));
+        const float a2 = fabs(float(h.z)), a3 = fabs(float(h.w));
+        lmax = max(lmax, max(max(a0, a1), max(a2, a3)));
+    }
+    max_reduce256(sh, tid, lane, sg, lmax);
+    const float s = sh[8] * (1.0f / 127.0f);
+    if (tid == 0u) xscale[row] = s;
+    const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    device char4* q4 = reinterpret_cast<device char4*>(qr);
+    for (uint i = tid; i < nvec; i += 256u) {
+        const half4 h = x4[i];
+        char4 q;
+        q.x = vit_quant_i8(float(h.x), inv);
+        q.y = vit_quant_i8(float(h.y), inv);
+        q.z = vit_quant_i8(float(h.z), inv);
+        q.w = vit_quant_i8(float(h.w), inv);
+        q4[i] = q;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. LayerNorm(768) fused with per-row INT8 quant + scale.
+//    Outputs both y (half, stride 768) and Xq (int8, stride 768) + xscale[row].
+//    Grid=(M,1,1), TG=256.
+// ---------------------------------------------------------------------------
+kernel void layernorm_i8_f16(
+    device const half*   x      [[buffer(0)]],
+    device const half*   w      [[buffer(1)]],
+    device const half*   b      [[buffer(2)]],
+    device half*         y      [[buffer(3)]],
+    device int8_t*       yq     [[buffer(4)]],
+    device float*        yscale [[buffer(5)]],
+    constant LnParams&   p      [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= p.M) return;
+    threadgroup float sh[9];
+    const uint K = 768u;
+    const ulong base = ulong(row) * ulong(K);
+    float v0 = float(x[base + tid]);
+    float v1 = float(x[base + tid + 256u]);
+    float v2 = float(x[base + tid + 512u]);
+
+    ln_reduce256(sh, tid, lane, sg, v0 + v1 + v2);
+    const float mean = sh[8] * (1.0f / float(K));
+    float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean;
+    ln_reduce256(sh, tid, lane, sg, d0 * d0 + d1 * d1 + d2 * d2);
+    const float var = sh[8] * (1.0f / float(K));
+    const float invr = rsqrt(var + p.eps);
+
+    const uint i0 = tid, i1 = tid + 256u, i2 = tid + 512u;
+    const half n0 = half(d0 * invr);
+    const half n1 = half(d1 * invr);
+    const half n2 = half(d2 * invr);
+    const half h0 = half(float(n0) * float(w[i0]) + float(b[i0]));
+    const half h1 = half(float(n1) * float(w[i1]) + float(b[i1]));
+    const half h2 = half(float(n2) * float(w[i2]) + float(b[i2]));
+    if ((p.pad0 & 1u) == 0u) {
+        y[base + i0] = h0;
+        y[base + i1] = h1;
+        y[base + i2] = h2;
+    }
+
+    float lmax = max(fabs(float(h0)), max(fabs(float(h1)), fabs(float(h2))));
+    max_reduce256(sh, tid, lane, sg, lmax);
+    const float s = sh[8] * (1.0f / 127.0f);
+    if (tid == 0u) yscale[row] = s;
+    const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    yq[base + i0] = vit_quant_i8(float(h0), inv);
+    yq[base + i1] = vit_quant_i8(float(h1), inv);
+    yq[base + i2] = vit_quant_i8(float(h2), inv);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Merger LayerNorm pack4 fused with per-merged-row INT8 quant.
+//    Grid=(M_merged,1,1), TG=256. Each TG normalizes 4 patch rows (4*768 =
+//    3072 values), writes the contiguous fp16 packed row AND one int8 row
+//    quantized with a single scale over all 3072 values.
+//    p.M = number of merged rows (= N_patches / 4).
+// ---------------------------------------------------------------------------
+kernel void layernorm_pack4_i8_f16(
+    device const half*   x      [[buffer(0)]],
+    device const half*   w      [[buffer(1)]],
+    device const half*   b      [[buffer(2)]],
+    device half*         y      [[buffer(3)]],
+    device int8_t*       yq     [[buffer(4)]],
+    device float*        yscale [[buffer(5)]],
+    constant LnParams&   p      [[buffer(6)]],
+    uint mrow [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (mrow >= p.M) return;
+    threadgroup float sh[9];
+    const uint K = 768u;
+    const uint i0 = tid, i1 = tid + 256u, i2 = tid + 512u;
+    const ulong out_base = ulong(mrow) * 3072ul;
+    half vals[12];
+    float lmax = 0.0f;
+
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 4u; ++r) {
+        const uint row = mrow * 4u + r;
+        const ulong base = ulong(row) * ulong(K);
+        float v0 = float(x[base + i0]);
+        float v1 = float(x[base + i1]);
+        float v2 = float(x[base + i2]);
+        ln_reduce256(sh, tid, lane, sg, v0 + v1 + v2);
+        const float mean = sh[8] * (1.0f / float(K));
+        float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean;
+        ln_reduce256(sh, tid, lane, sg, d0 * d0 + d1 * d1 + d2 * d2);
+        const float var = sh[8] * (1.0f / float(K));
+        const float invr = rsqrt(var + p.eps);
+        const half n0 = half(d0 * invr);
+        const half n1 = half(d1 * invr);
+        const half n2 = half(d2 * invr);
+        const half h0 = half(float(n0) * float(w[i0]) + float(b[i0]));
+        const half h1 = half(float(n1) * float(w[i1]) + float(b[i1]));
+        const half h2 = half(float(n2) * float(w[i2]) + float(b[i2]));
+        const ulong rb = out_base + ulong(r) * 768ul;
+        if ((p.pad0 & 1u) == 0u) {
+            y[rb + i0] = h0;
+            y[rb + i1] = h1;
+            y[rb + i2] = h2;
+        }
+        vals[r * 3u + 0u] = h0;
+        vals[r * 3u + 1u] = h1;
+        vals[r * 3u + 2u] = h2;
+        lmax = max(lmax, max(fabs(float(h0)), max(fabs(float(h1)), fabs(float(h2)))));
+    }
+
+    max_reduce256(sh, tid, lane, sg, lmax);
+    const float s = sh[8] * (1.0f / 127.0f);
+    if (tid == 0u) yscale[mrow] = s;
+    const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < 4u; ++r) {
+        const ulong rb = out_base + ulong(r) * 768ul;
+        yq[rb + i0] = vit_quant_i8(float(vals[r * 3u + 0u]), inv);
+        yq[rb + i1] = vit_quant_i8(float(vals[r * 3u + 1u]), inv);
+        yq[rb + i2] = vit_quant_i8(float(vals[r * 3u + 2u]), inv);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8b. LayerNorm(768) fused with residual add (x = half(x + r)) and INT8
+//     quant. Uploads the residual x_buf in place so the following LN (and
+//     future residuals) see the exact residual_add_f16 value.
+//     Buffers: 0 x(inout half), 1 r(half), 2 w, 3 b, 4 y(fp16), 5 yq(int8),
+//              6 yscale(f32), 7 LnParams. Grid=(M,1,1), TG=256.
+// ---------------------------------------------------------------------------
+kernel void layernorm_i8_res_f16(
+    device half*         x      [[buffer(0)]],
+    device const half*   r      [[buffer(1)]],
+    device const half*   w      [[buffer(2)]],
+    device const half*   b      [[buffer(3)]],
+    device half*         y      [[buffer(4)]],
+    device int8_t*       yq     [[buffer(5)]],
+    device float*        yscale [[buffer(6)]],
+    constant LnParams&   p      [[buffer(7)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= p.M) return;
+    threadgroup float sh[9];
+    const uint K = 768u;
+    const ulong base = ulong(row) * ulong(K);
+    const uint i0 = tid, i1 = tid + 256u, i2 = tid + 512u;
+    const half s0 = half(float(x[base + i0]) + float(r[base + i0]));
+    const half s1 = half(float(x[base + i1]) + float(r[base + i1]));
+    const half s2 = half(float(x[base + i2]) + float(r[base + i2]));
+    x[base + i0] = s0;
+    x[base + i1] = s1;
+    x[base + i2] = s2;
+    float v0 = float(s0), v1 = float(s1), v2 = float(s2);
+
+    ln_reduce256(sh, tid, lane, sg, v0 + v1 + v2);
+    const float mean = sh[8] * (1.0f / float(K));
+    float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean;
+    ln_reduce256(sh, tid, lane, sg, d0 * d0 + d1 * d1 + d2 * d2);
+    const float var = sh[8] * (1.0f / float(K));
+    const float invr = rsqrt(var + p.eps);
+
+    const half n0 = half(d0 * invr);
+    const half n1 = half(d1 * invr);
+    const half n2 = half(d2 * invr);
+    const half h0 = half(float(n0) * float(w[i0]) + float(b[i0]));
+    const half h1 = half(float(n1) * float(w[i1]) + float(b[i1]));
+    const half h2 = half(float(n2) * float(w[i2]) + float(b[i2]));
+    if ((p.pad0 & 1u) == 0u) {
+        y[base + i0] = h0;
+        y[base + i1] = h1;
+        y[base + i2] = h2;
+    }
+
+    float lmax = max(fabs(float(h0)), max(fabs(float(h1)), fabs(float(h2))));
+    max_reduce256(sh, tid, lane, sg, lmax);
+    const float s = sh[8] * (1.0f / 127.0f);
+    if (tid == 0u) yscale[row] = s;
+    const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    yq[base + i0] = vit_quant_i8(float(h0), inv);
+    yq[base + i1] = vit_quant_i8(float(h1), inv);
+    yq[base + i2] = vit_quant_i8(float(h2), inv);
+}
+
+// ---------------------------------------------------------------------------
+// 8c. Merger LayerNorm pack4 fused with residual add and per-merged-row INT8
+//     quant. Buffers: 0 x, 1 r, 2 w, 3 b, 4 y(fp16), 5 yq(int8),
+//     6 yscale(f32), 7 LnParams (p.M = merged rows). Grid=(M,1,1), TG=256.
+// ---------------------------------------------------------------------------
+kernel void layernorm_pack4_i8_res_f16(
+    device const half*   x      [[buffer(0)]],
+    device const half*   r      [[buffer(1)]],
+    device const half*   w      [[buffer(2)]],
+    device const half*   b      [[buffer(3)]],
+    device half*         y      [[buffer(4)]],
+    device int8_t*       yq     [[buffer(5)]],
+    device float*        yscale [[buffer(6)]],
+    constant LnParams&   p      [[buffer(7)]],
+    uint mrow [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (mrow >= p.M) return;
+    threadgroup float sh[9];
+    const uint K = 768u;
+    const uint i0 = tid, i1 = tid + 256u, i2 = tid + 512u;
+    const ulong out_base = ulong(mrow) * 3072ul;
+    half vals[12];
+    float lmax = 0.0f;
+
+    #pragma clang loop unroll(full)
+    for (uint rr = 0u; rr < 4u; ++rr) {
+        const uint row = mrow * 4u + rr;
+        const ulong base = ulong(row) * ulong(K);
+        const half s0 = half(float(x[base + i0]) + float(r[base + i0]));
+        const half s1 = half(float(x[base + i1]) + float(r[base + i1]));
+        const half s2 = half(float(x[base + i2]) + float(r[base + i2]));
+        float v0 = float(s0), v1 = float(s1), v2 = float(s2);
+        ln_reduce256(sh, tid, lane, sg, v0 + v1 + v2);
+        const float mean = sh[8] * (1.0f / float(K));
+        float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean;
+        ln_reduce256(sh, tid, lane, sg, d0 * d0 + d1 * d1 + d2 * d2);
+        const float var = sh[8] * (1.0f / float(K));
+        const float invr = rsqrt(var + p.eps);
+        const half n0 = half(d0 * invr);
+        const half n1 = half(d1 * invr);
+        const half n2 = half(d2 * invr);
+        const half h0 = half(float(n0) * float(w[i0]) + float(b[i0]));
+        const half h1 = half(float(n1) * float(w[i1]) + float(b[i1]));
+        const half h2 = half(float(n2) * float(w[i2]) + float(b[i2]));
+        const ulong rb = out_base + ulong(rr) * 768ul;
+        if ((p.pad0 & 1u) == 0u) {
+            y[rb + i0] = h0;
+            y[rb + i1] = h1;
+            y[rb + i2] = h2;
+        }
+        vals[rr * 3u + 0u] = h0;
+        vals[rr * 3u + 1u] = h1;
+        vals[rr * 3u + 2u] = h2;
+        lmax = max(lmax, max(fabs(float(h0)), max(fabs(float(h1)), fabs(float(h2)))));
+    }
+
+    max_reduce256(sh, tid, lane, sg, lmax);
+    const float s = sh[8] * (1.0f / 127.0f);
+    if (tid == 0u) yscale[mrow] = s;
+    const float inv = (s > 0.0f) ? (1.0f / s) : 0.0f;
+    #pragma clang loop unroll(full)
+    for (uint rr = 0u; rr < 4u; ++rr) {
+        const ulong rb = out_base + ulong(rr) * 768ul;
+        yq[rb + i0] = vit_quant_i8(float(vals[rr * 3u + 0u]), inv);
+        yq[rb + i1] = vit_quant_i8(float(vals[rr * 3u + 1u]), inv);
+        yq[rb + i2] = vit_quant_i8(float(vals[rr * 3u + 2u]), inv);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. INT8 W8A8 MPP GEMM: C[M,N] = A_q[M,K] * B_q[N,K]^T with epilogue
+//    (dequant acc * x_scale[m] * w_scale[n] -> half, + bias, + pos, GELU).
+//    A_q: [M_pad,K] int8 row-major; B_q: [N,K] int8 row-major; scales f32.
+//    BM=64, BN=128, BK=dynamic_extent, execution_simdgroups<4> (128 threads).
+//    Grid=((N+127)/128, ceil(M/64), 1). Epilogue variants are compile-time
+//    specialized (removes per-element flag branches from the hot loop).
+// ---------------------------------------------------------------------------
+template <uint FLAGS>
+static inline void gemm_i8_impl(
+    device const int8_t* Aq,
+    device const int8_t* Bq,
+    device const float* wscale,
+    device const float* xscale,
+    device const half* bias,
+    device const half* pos,
+    device half* C,
+    constant GemmParams& p,
+    uint2 tgid
+) {
+    constexpr int BM = 64;
+    constexpr int BN = 128;
+    const int m0 = int(tgid.y * uint(BM));
+    const int n0 = int(tgid.x * uint(BN));
+    if (m0 >= int(p.M) || n0 >= int(p.N)) return;
+
+    auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(Aq),
+        dextents<int32_t, 2>(int(p.K), int(p.M_pad)));
+    auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device int8_t*>(Bq),
+        dextents<int32_t, 2>(int(p.K), int(p.N)));
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, static_cast<int>(dynamic_extent), false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto mA = tA.slice(0, m0);
+    auto mB = tB.slice(0, n0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), int32_t>();
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0;
+    }
+    op.run(mA, mB, acc);
+
+    // Cooperative tensor epilogue + vectorized store (coalesced tile store).
+    // Rows M..M_pad-1 are within the allocated C/scale buffers and are never
+    // consumed (all consumers iterate only m < M).
+    auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        C, dextents<int32_t, 2>(int(p.N), int(p.M_pad)));
+    auto mY = tY.slice(n0, m0);
+    auto out_h = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), half>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            auto idx = acc.get_multidimensional_index(i);
+            const uint n = uint(n0) + uint(idx[0]);
+            const uint m = uint(m0) + uint(idx[1]);
+            float v = float(acc[i]) * xscale[m] * wscale[n];
+            if (FLAGS & GEMM_FLAG_BIAS) v += float(bias[n]);
+            half hv = half(v);
+            if (FLAGS & GEMM_FLAG_POS) {
+                if (m < p.M) {
+                    half ph = pos[ulong(m) * ulong(p.N) + ulong(n)];
+                    hv = vit_hadd(hv, ph);
+                }
+            }
+            if (FLAGS & GEMM_FLAG_GELU_TANH) hv = vit_gelu_tanh_fast_half(hv);
+            else if (FLAGS & GEMM_FLAG_GELU_ERF) hv = vit_gelu_erf_half(hv);
+            out_h[i] = hv;
+        }
+    }
+    out_h.store(mY);
+}
+
+#define DEFINE_GEMM_I8(NAME, FLAGS) \
+kernel void NAME( \
+    device const int8_t* Aq     [[buffer(0)]], \
+    device const int8_t* Bq     [[buffer(1)]], \
+    device const float*  wscale [[buffer(2)]], \
+    device const float*  xscale [[buffer(3)]], \
+    device const half*   bias   [[buffer(4)]], \
+    device const half*   pos    [[buffer(5)]], \
+    device half*         C      [[buffer(6)]], \
+    constant GemmParams& p      [[buffer(7)]], \
+    uint2 tgid [[threadgroup_position_in_grid]] \
+) { \
+    gemm_i8_impl<FLAGS>(Aq, Bq, wscale, xscale, bias, pos, C, p, tgid); \
+}
+
+DEFINE_GEMM_I8(gemm_i8_bias, GEMM_FLAG_BIAS)
+DEFINE_GEMM_I8(gemm_i8_bias_pos, GEMM_FLAG_BIAS | GEMM_FLAG_POS)
+DEFINE_GEMM_I8(gemm_i8_gelu_tanh, GEMM_FLAG_BIAS | GEMM_FLAG_GELU_TANH)
+DEFINE_GEMM_I8(gemm_i8_gelu_erf, GEMM_FLAG_BIAS | GEMM_FLAG_GELU_ERF)
