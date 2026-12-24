@@ -1,0 +1,678 @@
+// Qwen3.5-0.8B text decoder (Track 3) — Metal 4.1 / MPP kernels.
+// Runtime-compiled via MTLDevice newLibraryWithSource (MTLLanguageVersion4_1).
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+// ---------------------------------------------------------------------------
+// General FP16 GEMM via MetalPerformancePrimitives matmul2d:
+//   C[M,N] = A[M,K] * B[N,K]^T  (A row-major, B row-major, all half, fp32 acc)
+// K must be a multiple of BK; N padded extents handled by MPP bounds checks.
+// M is the real row count; host allocates A/C padded to BM so global accesses
+// past M stay in bounds.
+// ---------------------------------------------------------------------------
+struct GemmParams {
+    int M;
+    int N;
+    int K;
+};
+
+template <int BM, int BN, int BK>
+inline void gemm_f16_impl(
+    device half* A, device half* B, device half* C,
+    constant GemmParams& p, uint2 tgid
+) {
+    const int m0 = int(tgid.y) * BM;
+    const int n0 = int(tgid.x) * BN;
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        A, dextents<int32_t, 2>(p.K, p.M));
+    auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        B, dextents<int32_t, 2>(p.K, p.N));
+    auto tC = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+        C, dextents<int32_t, 2>(p.N, p.M));
+
+    constexpr auto desc = matmul2d_descriptor(
+        BM, BN, BK, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<4>> op;
+
+    auto mA0 = tA.slice(0, m0);
+    auto mC = tC.slice(n0, m0);
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+
+    for (int k = 0; k < p.K; k += BK) {
+        auto mA = tA.slice(k, m0);
+        auto mB = tB.slice(k, n0);
+        op.run(mA, mB, acc);
+    }
+
+    auto out_h = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(tB), half>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < acc.get_capacity(); ++i)
+        if (acc.is_valid_element(i)) out_h[i] = half(acc[i]);
+    out_h.store(mC);
+}
+
+kernel void gemm_f16_bm64(
+    device half* A [[buffer(0)]], device half* B [[buffer(1)]],
+    device half* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    gemm_f16_impl<64, 64, 128>(A, B, C, p, tgid);
+}
+
+kernel void gemm_f16_bm128(
+    device half* A [[buffer(0)]], device half* B [[buffer(1)]],
+    device half* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    gemm_f16_impl<128, 64, 128>(A, B, C, p, tgid);
+}
+
+// ---------------------------------------------------------------------------
+// Input embedding gather (+ state projection Linear(5->1024)).
+// ---------------------------------------------------------------------------
+struct EmbedParams {
+    int T;
+    int frame_tokens;
+    int fovea_tokens;
+};
+
+kernel void embed_gather(
+    device const int* token_ids [[buffer(0)]],
+    device const int* segment [[buffer(1)]],
+    device const int* index [[buffer(2)]],
+    device const float* projection_state [[buffer(3)]],
+    device const float* frame_tokens [[buffer(4)]],
+    device const float* fovea_tokens [[buffer(5)]],
+    device const half* embed_tokens [[buffer(6)]],
+    device const half* state_proj_w [[buffer(7)]],
+    device const half* state_proj_b [[buffer(8)]],
+    device const half* head_tokens [[buffer(9)]],
+    device half* out [[buffer(10)]],
+    constant EmbedParams& p [[buffer(11)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    if (t >= p.T) return;
+    const int d = int(tgid.x) * 256 + int(tid);
+    const int seg = segment[t];
+    const int idx = index[t];
+    half v = half(0.0h);
+    if (seg == 0) {
+        const int tok = token_ids[idx];
+        v = embed_tokens[(size_t)tok * 1024u + (size_t)d];
+    } else if (seg == 1) {
+        float acc = 0.0f;
+        for (int j = 0; j < 5; ++j) {
+            const half xh = half(projection_state[(size_t)idx * 5u + (size_t)j]);
+            const half wh = state_proj_w[(size_t)d * 5u + (size_t)j];
+            acc += float(xh) * float(wh);
+        }
+        v = half(acc + float(state_proj_b[d]));
+    } else if (seg == 2) {
+        v = half(fovea_tokens[(size_t)idx * 1024u + (size_t)d]);
+    } else if (seg == 4) {
+        v = head_tokens[(size_t)idx * 1024u + (size_t)d];
+    } else if (seg == 5) {
+        v = half(frame_tokens[(size_t)idx * 1024u + (size_t)d]);
+    }
+    out[(size_t)t * 1024u + (size_t)d] = v;
+}
+
+// ---------------------------------------------------------------------------
+// Centred RMSNorm: y = half(rms_norm(x_f32, 1 + w_f32, eps)).
+// One 128-thread threadgroup per row.
+// ---------------------------------------------------------------------------
+struct NormParams {
+    int rows;
+    int dim;
+    int in_stride;
+    int out_stride;
+    int in_offset;
+    int out_offset;
+    float eps;
+    int pad0;
+};
+
+kernel void rmsnorm_centred_f16(
+    device const half* in [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device half* out [[buffer(2)]],
+    constant NormParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint row [[threadgroup_position_in_grid]]
+) {
+    if (row >= uint(p.rows)) return;
+    threadgroup float sh[4];
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    float ss = 0.0f;
+    device const half* xrow = in + p.in_offset + (size_t)row * (size_t)p.in_stride;
+    for (int d = int(tid); d < p.dim; d += 128) {
+        const float x = float(xrow[d]);
+        ss += x * x;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) sh[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (int i = 0; i < 4; ++i) s += sh[i];
+        sh[0] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float r = rsqrt(sh[0] / float(p.dim) + p.eps);
+    device half* yrow = out + p.out_offset + (size_t)row * (size_t)p.out_stride;
+    for (int d = int(tid); d < p.dim; d += 128) {
+        const float x = float(xrow[d]);
+        const float y = x * r * (1.0f + w[d]);
+        yrow[d] = half(y);
+    }
+}
+
+// Final norm: centred RMSNorm cast fp16 then converted to float32 output.
+kernel void final_norm_centred_f32(
+    device const half* in [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant NormParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint row [[threadgroup_position_in_grid]]
+) {
+    if (row >= uint(p.rows)) return;
+    threadgroup float sh[4];
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    float ss = 0.0f;
+    device const half* xrow = in + p.in_offset + (size_t)row * (size_t)p.in_stride;
+    for (int d = int(tid); d < p.dim; d += 128) {
+        const float x = float(xrow[d]);
+        ss += x * x;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) sh[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (int i = 0; i < 4; ++i) s += sh[i];
+        sh[0] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float r = rsqrt(sh[0] / float(p.dim) + p.eps);
+    device float* yrow = out + p.out_offset + (size_t)row * (size_t)p.out_stride;
+    for (int d = int(tid); d < p.dim; d += 128) {
+        const float x = float(xrow[d]);
+        const half yh = half(x * r * (1.0f + w[d]));
+        yrow[d] = float(yh);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GatedDeltaNet kernels
+// ---------------------------------------------------------------------------
+struct ConvParams {
+    int T;
+    int C;
+};
+
+// Causal depthwise conv1d (k=4, left pad 3) + SiLU, fp16 in/out (conv acc fp32,
+// conv result rounded to fp16 then SiLU in fp16 like MLX).
+// Channels 0..4095 (q|k) write to out_qk [T,4096]; channels 4096..6143 (v)
+// write to out_v [T,2048].
+kernel void gdn_conv_silu(
+    device const half* mixed [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device half* out_qk [[buffer(2)]],
+    device half* out_v [[buffer(3)]],
+    constant ConvParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    const int t = int(tgid.y);
+    const int c = int(tgid.x) * 256 + int(tid);
+    if (t >= p.T || c >= p.C) return;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int ti = t - 3 + k;
+        if (ti >= 0) {
+            acc += float(w[(size_t)c * 4u + (size_t)k]) *
+                   float(mixed[(size_t)ti * (size_t)p.C + (size_t)c]);
+        }
+    }
+    const float ch = float(half(acc));
+    const half y = half(ch / (1.0f + exp(-ch)));
+    if (c < 4096) {
+        out_qk[(size_t)t * 4096u + (size_t)c] = y;
+    } else {
+        out_v[(size_t)t * 2048u + (size_t)(c - 4096)] = y;
+    }
+}
+
+struct GdnGateParams {
+    int T;
+};
+
+// in_proj_b (16) -> sigmoid(fp32(half)) = beta; in_proj_a (16) -> decay.
+// One 32-thread threadgroup per token; lane n<16 does b, n>=16 does a.
+kernel void gdn_gates(
+    device const half* x [[buffer(0)]],
+    device const half* w_b [[buffer(1)]],
+    device const half* w_a [[buffer(2)]],
+    device const float* A_log [[buffer(3)]],
+    device const float* dt_bias [[buffer(4)]],
+    device float* beta [[buffer(5)]],
+    device float* decay [[buffer(6)]],
+    constant GdnGateParams& p [[buffer(7)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint n [[thread_index_in_threadgroup]]
+) {
+    if (int(t) >= p.T) return;
+    device const half* xrow = x + (size_t)t * 1024u;
+    const bool is_b = (n < 16u);
+    const uint o = is_b ? n : (n - 16u);
+    device const half* wr = (is_b ? w_b : w_a) + (size_t)o * 1024u;
+    float acc = 0.0f;
+    for (int k = 0; k < 1024; ++k) {
+        acc += float(xrow[k]) * float(wr[k]);
+    }
+    const float h = float(half(acc));
+    if (is_b) {
+        beta[(size_t)t * 16u + (size_t)o] = 1.0f / (1.0f + exp(-h));
+    } else {
+        const float a = h + dt_bias[o];
+        const float sp = a > 20.0f ? a : log(1.0f + exp(a));
+        const float log_decay = -exp(A_log[o]) * sp;
+        decay[(size_t)t * 16u + (size_t)o] = exp(log_decay);
+    }
+}
+
+struct L2Params {
+    int T;
+};
+
+// L2-normalize q (and multiply by 1/sqrt(128)) and k over 128 dims, fp32.
+// grid (T, 32): y<16 -> q head y, y>=16 -> k head y-16.
+kernel void gdn_qk_l2(
+    device const half* conv_qk [[buffer(0)]],
+    device float* qf [[buffer(1)]],
+    device float* kf [[buffer(2)]],
+    constant L2Params& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const int t = int(tgid.x);
+    const int y = int(tgid.y);
+    if (t >= p.T) return;
+    const bool is_q = y < 16;
+    const int h = is_q ? y : (y - 16);
+    const int base = (is_q ? h * 128 : 2048 + h * 128);
+    device const half* src = conv_qk + (size_t)t * 4096u + (size_t)base;
+    float s[4];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = int(lane) + 32 * i;
+        s[i] = float(src[d]);
+        ss += s[i] * s[i];
+    }
+    ss = simd_sum(ss);
+    const float inv = rsqrt(ss + 1e-6f);
+    device float* dst = (is_q ? qf : kf) + ((size_t)t * 16u + (size_t)h) * 128u;
+    if (is_q) {
+        const float scale = 0.088388347648318442f;  // 1/sqrt(128)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = int(lane) + 32 * i;
+            dst[d] = (s[i] * inv) * scale;
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = int(lane) + 32 * i;
+            dst[d] = s[i] * inv;
+        }
+    }
+}
+
+struct GdnDeltaParams {
+    int T;
+};
+
+// MLX gated_delta_rule recurrence (zero initial state), batch=1, Hk=Hv=16,
+// Dk=Dv=128. Each 32-lane warp owns 4 value rows (dv) to share k/q loads and
+// expose 4 independent simd_sum chains per time step.
+// grid (1, 32, 16) threadgroups, 32 threads each -> dv0 = tgid.y * 4.
+kernel void gdn_delta(
+    device const float* qf [[buffer(0)]],
+    device const float* kf [[buffer(1)]],
+    device const half* v [[buffer(2)]],
+    device const float* decay [[buffer(3)]],
+    device const float* beta [[buffer(4)]],
+    device float* y [[buffer(5)]],
+    constant GdnDeltaParams& p [[buffer(6)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    const int lane = int(gid.x);    // 0..31
+    const int dv0 = int(gid.y) * 4; // 0..124
+    const int hv = int(gid.z);      // 0..15
+    float state[4][4];
+    #pragma unroll
+    for (int r = 0; r < 4; ++r)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) state[r][i] = 0.0f;
+
+    for (int t = 0; t < p.T; ++t) {
+        const size_t base = ((size_t)t * 16u + (size_t)hv) * 128u;
+        const float gate = decay[(size_t)t * 16u + (size_t)hv];
+        const float beta_t = beta[(size_t)t * 16u + (size_t)hv];
+        float k[4], q[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = 4 * lane + i;
+            k[i] = kf[base + (size_t)d];
+            q[i] = qf[base + (size_t)d];
+        }
+        float outv[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            float memory = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                state[r][i] *= gate;
+                memory += state[r][i] * k[i];
+            }
+            memory = simd_sum(memory);
+            const float delta = (float(v[base + (size_t)(dv0 + r)]) - memory) * beta_t;
+            float out = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                state[r][i] += k[i] * delta;
+                out += state[r][i] * q[i];
+            }
+            outv[r] = simd_sum(out);
+        }
+        if (lane == 0) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) y[base + (size_t)(dv0 + r)] = outv[r];
+        }
+    }
+}
+
+// GatedNorm: out = half( norm_w * half(rms_norm_none(half(y), 128)) * silu(fp32(z)) )
+// grid (T, 16), 32 lanes per (t, head); dim 128.
+kernel void gated_norm(
+    device const float* y [[buffer(0)]],
+    device const half* z [[buffer(1)]],
+    device const float* norm_w [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant GdnDeltaParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const int t = int(tgid.x);
+    const int h = int(tgid.y);
+    if (t >= p.T) return;
+    const size_t base = ((size_t)t * 16u + (size_t)h) * 128u;
+    float x[4];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = int(lane) + 32 * i;
+        x[i] = float(half(y[base + (size_t)d]));
+        ss += x[i] * x[i];
+    }
+    ss = simd_sum(ss);
+    const float r = rsqrt(ss / 128.0f + 1e-6f);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int d = int(lane) + 32 * i;
+        const half normed = half(x[i] * r);
+        const float scaled = norm_w[d] * float(normed);
+        const float zh = float(z[base + (size_t)d]);
+        const float silu = zh / (1.0f + exp(-zh));
+        out[base + (size_t)d] = half(scaled * silu);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FullAttention kernels
+// ---------------------------------------------------------------------------
+struct AttnPrepParams {
+    int T;
+};
+
+// q/k centred RMSNorm (256 dims) + partial MRoPE (first 64 dims, fp16 math).
+// grid (T, 10): y 0..7 -> q heads, 8..9 -> kv heads. 32 lanes per row.
+kernel void attn_prep(
+    device const half* qg [[buffer(0)]],
+    device const half* kproj [[buffer(1)]],
+    device const float* qnw [[buffer(2)]],
+    device const float* knw [[buffer(3)]],
+    device const half* cos_tab [[buffer(4)]],
+    device const half* sin_tab [[buffer(5)]],
+    device half* qout [[buffer(6)]],
+    device half* kout [[buffer(7)]],
+    constant AttnPrepParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const uint t = tgid.x;
+    const uint head = tgid.y;
+    if (int(t) >= p.T) return;
+    const bool is_q = head < 8u;
+    const uint h = is_q ? head : (head - 8u);
+    device const half* src = is_q
+        ? (qg + (size_t)t * 4096u + (size_t)h * 512u)
+        : (kproj + (size_t)t * 512u + (size_t)h * 256u);
+    device const float* w = is_q ? qnw : knw;
+
+    float x[8];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = int(lane) + 32 * i;
+        x[i] = float(src[d]);
+        ss += x[i] * x[i];
+    }
+    ss = simd_sum(ss);
+    const float r = rsqrt(ss / 256.0f + 1e-6f);
+    half nh[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = int(lane) + 32 * i;
+        nh[i] = half(x[i] * r * (1.0f + w[d]));
+    }
+    // rotate first 64 dims (pairs lane, lane+32)
+    const float c = float(cos_tab[(size_t)t * 32u + (size_t)lane]);
+    const float s = float(sin_tab[(size_t)t * 32u + (size_t)lane]);
+    const half a = nh[0];
+    const half b = nh[1];
+    const half p0 = half(float(a) * c);
+    const half p1 = half(float(b) * s);
+    const half o0 = half(float(p0) - float(p1));
+    const half p2 = half(float(b) * c);
+    const half p3 = half(float(a) * s);
+    const half o1 = half(float(p2) + float(p3));
+
+    if (is_q) {
+        device half* dst = qout + ((size_t)t * 8u + (size_t)h) * 256u;
+        dst[lane] = o0;
+        dst[lane + 32u] = o1;
+        #pragma unroll
+        for (int i = 2; i < 8; ++i) dst[lane + 32u * uint(i)] = nh[i];
+    } else {
+        device half* dst = kout + ((size_t)t * 2u + (size_t)h) * 256u;
+        dst[lane] = o0;
+        dst[lane + 32u] = o1;
+        #pragma unroll
+        for (int i = 2; i < 8; ++i) dst[lane + 32u * uint(i)] = nh[i];
+    }
+}
+
+struct GateParams {
+    int T;
+};
+
+// gate_sig = half(sigmoid(gate)) for the output gate [T, 2048].
+kernel void attn_gate_sig(
+    device const half* qg [[buffer(0)]],
+    device half* out [[buffer(1)]],
+    constant GateParams& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const int t = int(tgid.y);
+    if (t >= p.T) return;
+    const int j = int(tgid.x) * 256 + int(tid);
+    const int h = j >> 8;
+    const int v = j & 255;
+    const float g = float(qg[(size_t)t * 4096u + (size_t)h * 512u + 256u + (size_t)v]);
+    out[(size_t)t * 2048u + (size_t)j] = half(1.0f / (1.0f + exp(-g)));
+}
+
+struct FlashParams {
+    int T;
+    float scale;
+};
+
+// Causal GQA flash attention: 8 q heads, 2 kv heads, hd=256, fp16 in/out.
+// One 128-thread threadgroup = 4 simdgroups = 4 query tokens; each 32-lane
+// simdgroup computes the full 256-dim output (8 contiguous dims per lane),
+// streaming keys sequentially with online softmax in fp32.
+kernel void attn_flash_gqa(
+    device const half* q [[buffer(0)]],
+    device const half* k [[buffer(1)]],
+    device const half* v [[buffer(2)]],
+    device half* out [[buffer(3)]],
+    constant FlashParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    const int qi = int(tgid.x) * 4 + int(sg);
+    if (qi >= p.T) return;
+    const int qh = int(tgid.y);
+    const int kvh = qh >> 2;
+    const uint off = lane * 8u;
+
+    device const half* qptr = q + ((size_t)qi * 8u + (size_t)qh) * 256u + off;
+    float qf[8];
+    {
+        const half4 a = *reinterpret_cast<device const half4*>(qptr);
+        const half4 b = *reinterpret_cast<device const half4*>(qptr + 4);
+        qf[0] = float(a.x); qf[1] = float(a.y); qf[2] = float(a.z); qf[3] = float(a.w);
+        qf[4] = float(b.x); qf[5] = float(b.y); qf[6] = float(b.z); qf[7] = float(b.w);
+    }
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    for (int j = 0; j <= qi; ++j) {
+        device const half* kptr = k + ((size_t)j * 2u + (size_t)kvh) * 256u + off;
+        float dot = 0.0f;
+        {
+            const half4 a = *reinterpret_cast<device const half4*>(kptr);
+            const half4 b = *reinterpret_cast<device const half4*>(kptr + 4);
+            dot = qf[0] * float(a.x) + qf[1] * float(a.y) + qf[2] * float(a.z) + qf[3] * float(a.w)
+                + qf[4] * float(b.x) + qf[5] * float(b.y) + qf[6] * float(b.z) + qf[7] * float(b.w);
+        }
+        const float score = simd_sum(dot) * p.scale;
+        float pw;
+        if (score > m) {
+            const float alpha = exp(m - score);
+            l = l * alpha + 1.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc[i] *= alpha;
+            m = score;
+            pw = 1.0f;
+        } else {
+            pw = exp(score - m);
+            l += pw;
+        }
+        device const half* vptr = v + ((size_t)j * 2u + (size_t)kvh) * 256u + off;
+        const half4 va = *reinterpret_cast<device const half4*>(vptr);
+        const half4 vb = *reinterpret_cast<device const half4*>(vptr + 4);
+        acc[0] += pw * float(va.x); acc[1] += pw * float(va.y);
+        acc[2] += pw * float(va.z); acc[3] += pw * float(va.w);
+        acc[4] += pw * float(vb.x); acc[5] += pw * float(vb.y);
+        acc[6] += pw * float(vb.z); acc[7] += pw * float(vb.w);
+    }
+    const float inv = 1.0f / l;
+    device half* optr = out + ((size_t)qi * 8u + (size_t)qh) * 256u + off;
+    half4 oa, ob;
+    oa.x = half(acc[0] * inv); oa.y = half(acc[1] * inv);
+    oa.z = half(acc[2] * inv); oa.w = half(acc[3] * inv);
+    ob.x = half(acc[4] * inv); ob.y = half(acc[5] * inv);
+    ob.z = half(acc[6] * inv); ob.w = half(acc[7] * inv);
+    *reinterpret_cast<device half4*>(optr) = oa;
+    *reinterpret_cast<device half4*>(optr + 4) = ob;
+}
+
+// out = half(attn * gate_sig), both fp16 [T,2048].
+kernel void attn_gate_mul(
+    device const half* attn [[buffer(0)]],
+    device const half* gate [[buffer(1)]],
+    device half* out [[buffer(2)]],
+    constant GateParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const int t = int(tgid.y);
+    if (t >= p.T) return;
+    const int j = int(tgid.x) * 256 + int(tid);
+    const size_t idx = (size_t)t * 2048u + (size_t)j;
+    out[idx] = half(float(attn[idx]) * float(gate[idx]));
+}
+
+// ---------------------------------------------------------------------------
+// Elementwise: residual add (fp16 rounded) and SwiGLU.
+// ---------------------------------------------------------------------------
+struct ElemParams {
+    int n;
+};
+
+kernel void add_f16(
+    device const half* a [[buffer(0)]],
+    device const half* b [[buffer(1)]],
+    device half* out [[buffer(2)]],
+    constant ElemParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (int(gid) >= p.n) return;
+    out[gid] = half(float(a[gid]) + float(b[gid]));
+}
+
+struct SwiGLUParams {
+    int T;
+    int D;
+};
+
+kernel void swiglu_f16(
+    device const half* gate [[buffer(0)]],
+    device const half* up [[buffer(1)]],
+    device half* out [[buffer(2)]],
+    constant SwiGLUParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const int t = int(tgid.y);
+    if (t >= p.T) return;
+    const int j = int(tgid.x) * 256 + int(tid);
+    if (j >= p.D) return;
+    const size_t idx = (size_t)t * (size_t)p.D + (size_t)j;
+    const float g = float(gate[idx]);
+    const float u = float(up[idx]);
+    const half s = half(g / (1.0f + exp(-g)));
+    out[idx] = half(float(s) * u);
+}
