@@ -75,31 +75,43 @@ run_step() {
   fi
 }
 
-# 1) C++/Metal unit tests (optional presence)
-for t in test_preproc test_vision test_text; do
-  if [ -x "$ROOT/build/$t" ]; then
-    run_step "$t" "$ROOT/build/$t"
-  else
-    skip "$t" "build/$t missing"
-  fi
-done
+FIRST="$(find "$GOLDEN_DIR" -maxdepth 2 -mindepth 2 -name meta.json -print 2>/dev/null | sort | head -1)"
+FIXTURE=""
+if [ -n "$FIRST" ]; then FIXTURE="$(dirname "$FIRST")"; fi
 
-# 2) First fixture through dexter_parity
-if [ -x "$ROOT/build/dexter_parity" ] && [ -d "$GOLDEN_DIR" ]; then
-  FIRST="$(find "$GOLDEN_DIR" -maxdepth 2 -mindepth 2 -name meta.json -print 2>/dev/null | sort | head -1)"
-  if [ -n "$FIRST" ]; then
-    FIXTURE="$(dirname "$FIRST")"
-    if [ -d "$MODEL_DIR" ]; then
-      run_step "dexter_parity_first_fixture" \
-        "$ROOT/build/dexter_parity" --golden "$FIXTURE" --model-dir "$MODEL_DIR"
-    else
-      skip "dexter_parity_first_fixture" "model dir missing: $MODEL_DIR"
-    fi
+# 1) C++/Metal unit tests
+if [ -x "$ROOT/build/test_preproc" ] && [ -n "$FIXTURE" ]; then
+  run_step "test_preproc" "$ROOT/build/test_preproc" --golden "$GOLDEN_DIR" \
+    --tokenizer "$MODEL_DIR/tokenizer.bin" --dump /tmp/dexter_test_preproc_$$.bin
+  rm -f /tmp/dexter_test_preproc_$$.bin
+else
+  skip "test_preproc" "build/test_preproc missing"
+fi
+if [ -x "$ROOT/build/test_vision" ]; then
+  if [ -n "$FIXTURE" ]; then
+    run_step "test_vision" "$ROOT/build/test_vision" "$FIXTURE" --weights "$MODEL_DIR/weights.bin" --bench-iters 2
   else
-    skip "dexter_parity_first_fixture" "no golden fixture under $GOLDEN_DIR"
+    run_step "test_vision" "$ROOT/build/test_vision"
   fi
 else
-  skip "dexter_parity_first_fixture" "build/dexter_parity missing"
+  skip "test_vision" "build/test_vision missing"
+fi
+if [ -x "$ROOT/build/test_text" ] && [ -n "$FIXTURE" ]; then
+  run_step "test_text" "$ROOT/build/test_text" "$MODEL_DIR/weights.bin" "$FIXTURE"
+else
+  skip "test_text" "build/test_text missing"
+fi
+
+# 2) First fixture through dexter_parity
+if [ -x "$ROOT/build/dexter_parity" ] && [ -n "$FIXTURE" ]; then
+  if [ -d "$MODEL_DIR" ]; then
+    run_step "dexter_parity_first_fixture" \
+      "$ROOT/build/dexter_parity" --golden "$FIXTURE" --model-dir "$MODEL_DIR"
+  else
+    skip "dexter_parity_first_fixture" "model dir missing: $MODEL_DIR"
+  fi
+else
+  skip "dexter_parity_first_fixture" "build/dexter_parity missing or no fixture"
 fi
 
 # 3) 3-step server smoke (spawns server, sends obs, checks SIGTERM 4410 close)
