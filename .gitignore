@@ -1,0 +1,8 @@
+build/
+models/
+*.log
+.DS_Store
+.worktrees/
+__pycache__/
+research tmp/
+tests/golden/
