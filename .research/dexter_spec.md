@@ -230,9 +230,16 @@ Constants from config.json: `control_hz=30`, `history_stride=1`, `action_offset=
 ### 2.4 Sequence layout (single sample, layout v2)
 Segment ids: TEXT=0, STATE=1, FOVEA=2, HEAD=4, FRAME=5.
 Text tokenizer: Qwen3.5 byte-level BPE (tokenizer.json, vocab 248044 + 26 added tokens), no chat
-template, `add_special_tokens=False`. Special ids: vision_start=248053, vision_end=248054,
+template, `add_special_tokens=False`, BUT the SmolVLA preprocessor's NewLineProcessor appends a
+trailing `\n` to the prompt before tokenization (e.g. 23 prompt tokens for the 1366x768 click_save
+task, last token id 198 newline). Special ids: vision_start=248053, vision_end=248054,
 image_pad=248056. Example: `"Device: pc. Screen: 960x512. Task: Click Save"` → ids
-`[6768,25,12927,13,13548,25,220,24,21,15,87,20,16,17,13,5261,25,8916,9949]` (19 tokens).
+`[6768,25,12927,13,13548,25,220,24,21,15,87,20,16,17,13,5261,25,8916,9949]` (19 tokens) before
+the trailing newline processor; in layout the prompt has the trailing newline token 198.
+Preprocessed.token_ids is the compact TEXT token bank (length = #TEXT tokens, e.g. 132), indexed
+by `index[t]` for TEXT slots; FRAME/FOVEA/STATE/HEAD use their own ordinals. Golden
+`frame_pixels.npy`/`fovea_pixels.npy` store resized uint8 as float32 (0..255); model normalization
+is `(v/255-0.5)/0.5`.
 Timestamps: `"<{:.2f} seconds>"` e.g. `<0.00 seconds>` → `[27,15,13,15,15,6283,29]` (7 tokens).
 
 Token stream order:
