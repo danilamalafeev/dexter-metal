@@ -6,10 +6,10 @@ Usage:
 
 Comparisons (all 19 golden fixtures):
   token_ids / segment / index / positions / image_positions / image_sizes : exact
-  fovea_box : maxabs <= 1e-6
-  projection_state : maxabs <= 1e-5
-  frame_pixels / fovea_pixels (normalized golden) : maxabs reported, <= 0.02
-  frame_patches / fovea_patches (fp16 bits vs patchified golden) : reported
+  fovea_box : exact (maxabs 0)
+  projection_state : exact (maxabs 0)
+  frame_pixels / fovea_pixels (normalized golden) : exact (maxabs 0)
+  frame_patches / fovea_patches (fp16 bits vs patchified golden) : 0 bit mismatches
 """
 import json
 import os
@@ -230,13 +230,13 @@ def main():
         worst["image_sizes"] = max(worst["image_sizes"], is_abs)
 
         fbox_abs = float(np.abs(fovea_box - g_fbox).max())
-        check(fovea_box.shape == g_fbox.shape and fbox_abs <= 1e-6, f"fovea_box maxabs {fbox_abs}")
+        check(fovea_box.shape == g_fbox.shape and fbox_abs == 0.0, f"fovea_box maxabs {fbox_abs}")
         worst["fovea_box"] = max(worst["fovea_box"], fbox_abs)
 
         check(projection_state.shape == g_proj.shape,
               f"projection_state shape {projection_state.shape} != {g_proj.shape}")
         proj_abs = float(np.abs(projection_state - g_proj).max())
-        check(proj_abs <= 1e-5, f"projection_state maxabs {proj_abs}")
+        check(proj_abs == 0.0, f"projection_state maxabs {proj_abs}")
         worst["projection_state"] = max(worst["projection_state"], proj_abs)
 
         # Normalized pixel comparisons against golden (golden stores resized uint8 as float32).
@@ -246,8 +246,8 @@ def main():
         vp_abs = float(np.abs(fovea_pixels.reshape(gn_vp.shape) - gn_vp).max())
         check(frame_pixels.size == gn_fp.size, "frame_pixels size mismatch")
         check(fovea_pixels.size == gn_vp.size, "fovea_pixels size mismatch")
-        check(fp_abs <= 0.02, f"frame_pixels maxabs {fp_abs:.6f} > 0.02")
-        check(vp_abs <= 0.02, f"fovea_pixels maxabs {vp_abs:.6f} > 0.02")
+        check(fp_abs == 0.0, f"frame_pixels maxabs {fp_abs:.6f} != 0")
+        check(vp_abs == 0.0, f"fovea_pixels maxabs {vp_abs:.6f} != 0")
         worst["frame_pixels"] = max(worst["frame_pixels"], fp_abs)
         worst["fovea_pixels"] = max(worst["fovea_pixels"], vp_abs)
 
@@ -275,12 +275,9 @@ def main():
             worst["fovea_patch_ulp"] = max(worst["fovea_patch_ulp"], vp_ulp)
             worst["frame_patch_bit_mismatch"] = max(worst["frame_patch_bit_mismatch"], fp_bits_mismatch)
             worst["fovea_patch_bit_mismatch"] = max(worst["fovea_patch_bit_mismatch"], vp_bits_mismatch)
-            # Tolerance: only fp16 rounding differences near half-pixel tie cases are
-            # allowed; report absolute differences. Require every patch value within
-            # one uint8 normalization step (2/255 = 0.00784) and <= 2 fp16 ulp for
-            # all but a handful of tie pixels.
-            check(fp_abs_diff <= 0.008, f"frame_patches maxabs {fp_abs_diff:.6f}")
-            check(vp_abs_diff <= 0.008, f"fovea_patches maxabs {vp_abs_diff:.6f}")
+            # Bit-exactness is mandatory: every fp16 patch value must match.
+            check(fp_bits_mismatch == 0, f"frame_patches bit mismatches {fp_bits_mismatch}")
+            check(vp_bits_mismatch == 0, f"fovea_patches bit mismatches {vp_bits_mismatch}")
 
         print(f"{name:24s} {seq_len:4d} {prompt_len:3d} {proj_abs:9.2e} {fp_abs:8.5f} "
               f"{vp_abs:8.5f} {worst['frame_patch_abs']:8.5f} {worst['fovea_patch_abs']:8.5f} "

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -91,10 +92,113 @@ static int tokenizer_self_test(const Tokenizer& tok) {
   return 0;
 }
 
+struct Fixture {
+  std::string name;
+  RawFire fire;
+};
+
+static bool load_fixture(const fs::path& dir, Fixture& fx) {
+  fx.name = dir.filename().string();
+  std::string meta_text, err;
+  if (!read_text((dir / "meta.json").string(), meta_text)) {
+    std::cerr << fx.name << ": cannot read meta.json\n";
+    return false;
+  }
+  JsonValue meta;
+  if (!parse_json(meta_text, meta, &err) || !meta.is_object()) {
+    std::cerr << fx.name << ": bad meta.json: " << err << "\n";
+    return false;
+  }
+  RawFire& fire = fx.fire;
+  auto get_num = [&](const char* key) -> double {
+    const JsonValue* v = meta.find(key);
+    return (v && v->is_number()) ? v->number : 0.0;
+  };
+  const JsonValue* task = meta.find("task");
+  if (task && task->is_string()) fire.task = task->string;
+  fire.capture_w = static_cast<int>(get_num("width"));
+  fire.capture_h = static_cast<int>(get_num("height"));
+  fire.instruction_start = static_cast<float>(get_num("instruction_start"));
+  const JsonValue* times = meta.find("times");
+  const JsonValue* states = meta.find("states");
+  if (!times || !times->is_array() || !states || !states->is_array() ||
+      times->array.size() != states->array.size()) {
+    std::cerr << fx.name << ": bad times/states in meta.json\n";
+    return false;
+  }
+  fire.times.reserve(times->array.size());
+  for (const auto& t : times->array) fire.times.push_back(static_cast<float>(t.number));
+  fire.states.reserve(states->array.size());
+  for (const auto& row : states->array) {
+    if (!row.is_array() || row.array.size() != 5) {
+      std::cerr << fx.name << ": bad state row in meta.json\n";
+      return false;
+    }
+    std::array<float, 5> s{};
+    for (int i = 0; i < 5; ++i) s[i] = static_cast<float>(row.array[i].number);
+    fire.states.push_back(s);
+  }
+  if (!read_file((dir / "in_0.jpg").string(), fire.jpeg_earlier) ||
+      !read_file((dir / "in_1.jpg").string(), fire.jpeg_newest)) {
+    std::cerr << fx.name << ": cannot read input jpegs\n";
+    return false;
+  }
+  return true;
+}
+
+static double percentile(std::vector<double> v, double p) {
+  if (v.empty()) return 0.0;
+  std::sort(v.begin(), v.end());
+  size_t idx = static_cast<size_t>(p * static_cast<double>(v.size() - 1) + 0.5);
+  return v[std::min(idx, v.size() - 1)];
+}
+
+static int run_bench(const Tokenizer& tok, const std::vector<fs::path>& fixtures,
+                     const std::string& filter, int iters, int warmup) {
+  std::string err;
+  int matched = 0;
+  for (const auto& dir : fixtures) {
+    Fixture fx;
+    if (!load_fixture(dir, fx)) return 1;
+    if (!filter.empty() && fx.name.find(filter) == std::string::npos) continue;
+    ++matched;
+    for (int i = 0; i < warmup; ++i) {
+      Preprocessed pre;
+      if (!preprocess_fire(fx.fire, tok, pre, &err)) {
+        std::cerr << fx.name << ": preprocess_fire failed: " << err << "\n";
+        return 1;
+      }
+    }
+    std::vector<double> ms;
+    ms.reserve(static_cast<size_t>(iters));
+    for (int i = 0; i < iters; ++i) {
+      Preprocessed pre;  // fresh per fire, same as server RealModelRunner::run
+      if (!preprocess_fire(fx.fire, tok, pre, &err)) {
+        std::cerr << fx.name << ": preprocess_fire failed: " << err << "\n";
+        return 1;
+      }
+      ms.push_back(pre.prep_ms);
+    }
+    double sum = 0.0;
+    for (double t : ms) sum += t;
+    std::printf("BENCH %s iters=%d min=%.4f p50=%.4f p95=%.4f mean=%.4f ms\n",
+                fx.name.c_str(), iters, percentile(ms, 0.0), percentile(ms, 0.5),
+                percentile(ms, 0.95), sum / static_cast<double>(ms.size()));
+  }
+  if (matched == 0) {
+    std::cerr << "--bench matched no fixture (filter=" << filter << ")\n";
+    return 1;
+  }
+  return 0;
+}
+
 int main(int argc, char** argv) {
   std::string golden_dir;
   std::string tokenizer_path;
   std::string dump_path;
+  std::string bench_filter;
+  int bench_iters = 0;
+  int bench_warmup = 5;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--golden" && i + 1 < argc)
@@ -103,12 +207,21 @@ int main(int argc, char** argv) {
       tokenizer_path = argv[++i];
     else if (a == "--dump" && i + 1 < argc)
       dump_path = argv[++i];
+    else if (a == "--bench" && i + 1 < argc)
+      bench_iters = std::atoi(argv[++i]);
+    else if (a == "--bench-fixture" && i + 1 < argc)
+      bench_filter = argv[++i];
+    else if (a == "--bench-warmup" && i + 1 < argc)
+      bench_warmup = std::atoi(argv[++i]);
     else {
-      std::cerr << "usage: test_preproc --golden DIR --tokenizer PATH --dump FILE\n";
+      std::cerr << "usage: test_preproc --golden DIR --tokenizer PATH --dump FILE\n"
+                   "       test_preproc --golden DIR --tokenizer PATH --bench N "
+                   "[--bench-fixture SUBSTR] [--bench-warmup W]\n";
       return 2;
     }
   }
-  if (golden_dir.empty() || tokenizer_path.empty() || dump_path.empty()) {
+  if (golden_dir.empty() || tokenizer_path.empty() ||
+      (dump_path.empty() && bench_iters <= 0)) {
     std::cerr << "usage: test_preproc --golden DIR --tokenizer PATH --dump FILE\n";
     return 2;
   }
@@ -127,6 +240,7 @@ int main(int argc, char** argv) {
     }
   }
   std::sort(fixtures.begin(), fixtures.end());
+  if (bench_iters > 0) return run_bench(tok, fixtures, bench_filter, bench_iters, bench_warmup);
   Writer w(dump_path);
   if (!w.ok()) {
     std::cerr << "cannot open dump file " << dump_path << "\n";

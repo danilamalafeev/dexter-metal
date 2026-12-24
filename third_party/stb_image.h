@@ -5,6 +5,10 @@
  *   - replaced fancy chroma upsampling with IJG jdsample.c h2v2/h2v1/h1v2 formulas
  *   - replaced YCbCr->RGB conversion with IJG jdcolor.c fixed-point tables
  * Compile the implementation TU with -DSTBI_NO_SIMD (see src/jpeg_decode.cpp).
+ * On ARM64 (__ARM_NEON) src/jpeg_decode.cpp additionally installs bit-exact
+ * NEON versions of the patched IDCT, chroma resampling, YCbCr->RGB and DC-only
+ * fast path; baseline 4:2:0 JPEGs can also defer IDCT to a parallel pass
+ * (dex_defer_idct).
  */
 /* stb_image - v2.34 - public domain image loader - http://nothings.org/stb
                                   no warranty implied; use at your own risk
@@ -2070,6 +2074,7 @@ typedef struct
 
    int scan_n, order[4];
    int restart_interval, todo;
+   int dex_defer_idct;
 
 // kernels
    void (*idct_block_kernel)(stbi_uc *out, int out_stride, short data[64]);
@@ -2540,9 +2545,147 @@ stbi_inline static stbi_uc stbi__clamp(int x)
    t1 += p2+p4;                                \
    t0 += p1+p3;
 
+#if defined(__ARM_NEON)
+static inline void stbi__dex_idct1d_core(const int32x4_t in[8], int32x4_t raw[8])
+{
+   const int32x4_t c0_541 = vdupq_n_s32(4433);
+   const int32x4_t c0_765 = vdupq_n_s32(6270);
+   const int32x4_t c0_899 = vdupq_n_s32(-7373);
+   const int32x4_t c1_175 = vdupq_n_s32(9633);
+   const int32x4_t c1_847 = vdupq_n_s32(-15137);
+   const int32x4_t c1_961 = vdupq_n_s32(-16069);
+   const int32x4_t c2_053 = vdupq_n_s32(16819);
+   const int32x4_t c2_562 = vdupq_n_s32(-20995);
+   const int32x4_t c3_072 = vdupq_n_s32(25172);
+   const int32x4_t c0_298 = vdupq_n_s32(2446);
+   const int32x4_t c0_390 = vdupq_n_s32(-3196);
+   const int32x4_t c1_501 = vdupq_n_s32(12299);
+   int32x4_t z2 = in[2], z3 = in[6];
+   int32x4_t z1 = vmulq_s32(vaddq_s32(z2, z3), c0_541);
+   int32x4_t tmp2 = vaddq_s32(z1, vmulq_s32(z3, c1_847));
+   int32x4_t tmp3 = vaddq_s32(z1, vmulq_s32(z2, c0_765));
+   int32x4_t tmp0 = vshlq_n_s32(vaddq_s32(in[0], in[4]), 13);
+   int32x4_t tmp1 = vshlq_n_s32(vsubq_s32(in[0], in[4]), 13);
+   int32x4_t tmp10 = vaddq_s32(tmp0, tmp3);
+   int32x4_t tmp13 = vsubq_s32(tmp0, tmp3);
+   int32x4_t tmp11 = vaddq_s32(tmp1, tmp2);
+   int32x4_t tmp12 = vsubq_s32(tmp1, tmp2);
+   tmp0 = in[7]; tmp1 = in[5]; tmp2 = in[3]; tmp3 = in[1];
+   z1 = vaddq_s32(tmp0, tmp3);
+   z2 = vaddq_s32(tmp1, tmp2);
+   z3 = vaddq_s32(tmp0, tmp2);
+   int32x4_t z4 = vaddq_s32(tmp1, tmp3);
+   int32x4_t z5 = vmulq_s32(vaddq_s32(z3, z4), c1_175);
+   tmp0 = vmulq_s32(tmp0, c0_298);
+   tmp1 = vmulq_s32(tmp1, c2_053);
+   tmp2 = vmulq_s32(tmp2, c3_072);
+   tmp3 = vmulq_s32(tmp3, c1_501);
+   z1 = vmulq_s32(z1, c0_899);
+   z2 = vmulq_s32(z2, c2_562);
+   z3 = vaddq_s32(vmulq_s32(z3, c1_961), z5);
+   z4 = vaddq_s32(vmulq_s32(z4, c0_390), z5);
+   tmp0 = vaddq_s32(tmp0, vaddq_s32(z1, z3));
+   tmp1 = vaddq_s32(tmp1, vaddq_s32(z2, z4));
+   tmp2 = vaddq_s32(tmp2, vaddq_s32(z2, z3));
+   tmp3 = vaddq_s32(tmp3, vaddq_s32(z1, z4));
+   raw[0] = vaddq_s32(tmp10, tmp3);
+   raw[7] = vsubq_s32(tmp10, tmp3);
+   raw[1] = vaddq_s32(tmp11, tmp2);
+   raw[6] = vsubq_s32(tmp11, tmp2);
+   raw[2] = vaddq_s32(tmp12, tmp1);
+   raw[5] = vsubq_s32(tmp12, tmp1);
+   raw[3] = vaddq_s32(tmp13, tmp0);
+   raw[4] = vsubq_s32(tmp13, tmp0);
+}
+
+static inline void stbi__dex_transpose4(const int32x4_t r0, const int32x4_t r1,
+                                        const int32x4_t r2, const int32x4_t r3,
+                                        int32x4_t *c0, int32x4_t *c1, int32x4_t *c2,
+                                        int32x4_t *c3)
+{
+   int32x4x2_t t0 = vtrnq_s32(r0, r1);
+   int32x4x2_t t1 = vtrnq_s32(r2, r3);
+   *c0 = vcombine_s32(vget_low_s32(t0.val[0]), vget_low_s32(t1.val[0]));
+   *c2 = vcombine_s32(vget_high_s32(t0.val[0]), vget_high_s32(t1.val[0]));
+   *c1 = vcombine_s32(vget_low_s32(t0.val[1]), vget_low_s32(t1.val[1]));
+   *c3 = vcombine_s32(vget_high_s32(t0.val[1]), vget_high_s32(t1.val[1]));
+}
+
+static void stbi__dex_idct_block_neon(stbi_uc *out, int out_stride, short data[64])
+{
+   int32x4_t acol[8], bcol[8];
+   int g;
+   for (g = 0; g < 2; ++g) {
+      int32x4_t in[8], raw[8];
+      int k;
+      for (k = 0; k < 8; ++k)
+         in[k] = vmovl_s16(vld1_s16(data + 8 * k + g * 4));
+      stbi__dex_idct1d_core(in, raw);
+      for (k = 0; k < 8; ++k) {
+         int32x4_t v = vshrq_n_s32(vaddq_s32(raw[k], vdupq_n_s32(1024)), 11);
+         if (g == 0) acol[k] = v; else bcol[k] = v;
+      }
+   }
+   const int32x4_t bias = vdupq_n_s32(131072);
+   const int32x4_t add128 = vdupq_n_s32(128);
+   const int32x4_t zero = vdupq_n_s32(0);
+   const int32x4_t maxv = vdupq_n_s32(255);
+   int h;
+   for (h = 0; h < 2; ++h) {
+      int32x4_t in[8], raw[8], outv[8];
+      stbi__dex_transpose4(acol[h * 4 + 0], acol[h * 4 + 1], acol[h * 4 + 2],
+                           acol[h * 4 + 3], &in[0], &in[1], &in[2], &in[3]);
+      stbi__dex_transpose4(bcol[h * 4 + 0], bcol[h * 4 + 1], bcol[h * 4 + 2],
+                           bcol[h * 4 + 3], &in[4], &in[5], &in[6], &in[7]);
+      stbi__dex_idct1d_core(in, raw);
+      int k;
+      for (k = 0; k < 8; ++k) {
+         int32x4_t v = vshrq_n_s32(vaddq_s32(raw[k], bias), 18);
+         v = vaddq_s32(v, add128);
+         outv[k] = vminq_s32(vmaxq_s32(v, zero), maxv);
+      }
+      int32x4_t r0[4], r1[4];
+      stbi__dex_transpose4(outv[0], outv[1], outv[2], outv[3], &r0[0], &r0[1], &r0[2], &r0[3]);
+      stbi__dex_transpose4(outv[4], outv[5], outv[6], outv[7], &r1[0], &r1[1], &r1[2], &r1[3]);
+      int l;
+      for (l = 0; l < 4; ++l) {
+         uint16x4_t lo = vqmovn_u32(vreinterpretq_u32_s32(r0[l]));
+         uint16x4_t hi = vqmovn_u32(vreinterpretq_u32_s32(r1[l]));
+         uint8x8_t bytes = vqmovn_u16(vcombine_u16(lo, hi));
+         vst1_u8(out + (h * 4 + l) * out_stride, bytes);
+      }
+   }
+}
+#endif
+
 static void stbi__idct_block(stbi_uc *out, int out_stride, short data[64])
 {
    /* Port of IJG/libjpeg jidctint.c "islow" integer IDCT (CONST_BITS=13, PASS1_BITS=2). */
+   /* Fast path: DC-only block (common in flat UI regions). */
+   {
+      int only_dc = 1;
+      int k;
+      for (k = 1; k < 64; ++k) {
+         if (data[k] != 0) { only_dc = 0; break; }
+      }
+      if (only_dc) {
+         int32_t dcval = (int32_t)data[0] << 2;
+         int32_t tmp0 = dcval << 13;
+         int32_t v = 128 + ((tmp0 + (1 << 17)) >> 18);
+         stbi_uc p;
+         if (v < 0) v = 0; else if (v > 255) v = 255;
+         p = (stbi_uc)v;
+         for (k = 0; k < 8; ++k) {
+            stbi_uc *o = out + k * out_stride;
+            o[0]=p; o[1]=p; o[2]=p; o[3]=p; o[4]=p; o[5]=p; o[6]=p; o[7]=p;
+         }
+         return;
+      }
+   }
+#if defined(__ARM_NEON)
+   stbi__dex_idct_block_neon(out, out_stride, data);
+   return;
+#endif
    int32_t ws[64];
    int i;
    const int32_t CB = 13;
@@ -3094,8 +3237,13 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
          for (j=0; j < h; ++j) {
             for (i=0; i < w; ++i) {
                int ha = z->img_comp[n].ha;
-               if (!stbi__jpeg_decode_block(z, data, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
-               z->idct_block_kernel(z->img_comp[n].data+z->img_comp[n].w2*j*8+i*8, z->img_comp[n].w2, data);
+               if (z->dex_defer_idct) {
+                  short *cdst = z->img_comp[n].coeff + 64 * (i + j * z->img_comp[n].coeff_w);
+                  if (!stbi__jpeg_decode_block(z, cdst, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
+               } else {
+                  if (!stbi__jpeg_decode_block(z, data, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
+                  z->idct_block_kernel(z->img_comp[n].data+z->img_comp[n].w2*j*8+i*8, z->img_comp[n].w2, data);
+               }
                // every data block is an MCU, so countdown the restart interval
                if (--z->todo <= 0) {
                   if (z->code_bits < 24) stbi__grow_buffer_unsafe(z);
@@ -3122,8 +3270,13 @@ static int stbi__parse_entropy_coded_data(stbi__jpeg *z)
                         int x2 = (i*z->img_comp[n].h + x)*8;
                         int y2 = (j*z->img_comp[n].v + y)*8;
                         int ha = z->img_comp[n].ha;
-                        if (!stbi__jpeg_decode_block(z, data, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
-                        z->idct_block_kernel(z->img_comp[n].data+z->img_comp[n].w2*y2+x2, z->img_comp[n].w2, data);
+                        if (z->dex_defer_idct) {
+                           short *cdst = z->img_comp[n].coeff + 64 * ((x2 >> 3) + (y2 >> 3) * z->img_comp[n].coeff_w);
+                           if (!stbi__jpeg_decode_block(z, cdst, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
+                        } else {
+                           if (!stbi__jpeg_decode_block(z, data, z->huff_dc+z->img_comp[n].hd, z->huff_ac+ha, z->fast_ac[ha], n, z->dequant[z->img_comp[n].tq])) return 0;
+                           z->idct_block_kernel(z->img_comp[n].data+z->img_comp[n].w2*y2+x2, z->img_comp[n].w2, data);
+                        }
                      }
                   }
                }
@@ -3809,7 +3962,8 @@ static void stbi__YCbCr_to_RGB_row(stbi_uc *out, const stbi_uc *y, const stbi_uc
       if ((unsigned)r > 255) r = r < 0 ? 0 : 255;
       if ((unsigned)g > 255) g = g < 0 ? 0 : 255;
       if ((unsigned)b > 255) b = b < 0 ? 0 : 255;
-      out[0] = (stbi_uc)r; out[1] = (stbi_uc)g; out[2] = (stbi_uc)b; out[3] = 255;
+      out[0] = (stbi_uc)r; out[1] = (stbi_uc)g; out[2] = (stbi_uc)b;
+      if (step == 4) out[3] = 255;
       out += step;
    }
 }
@@ -3949,6 +4103,122 @@ static void stbi__YCbCr_to_RGB_simd(stbi_uc *out, stbi_uc const *y, stbi_uc cons
 }
 #endif
 
+
+// ---------------------------------------------------------------------------
+// dexter: exact NEON kernels matching the patched libjpeg-turbo scalar paths
+// (the stock stb SIMD kernels use different fixed-point rounding and are not
+// bit-exact). Enabled only when the implementation TU includes arm_neon.h.
+// ---------------------------------------------------------------------------
+#if defined(__ARM_NEON)
+static void stbi__dex_ycc4_vec(int32x4_t yy, int32x4_t cb, int32x4_t cr,
+                               int32x4_t *ro, int32x4_t *go, int32x4_t *bo)
+{
+   const int32x4_t c32768 = vdupq_n_s32(32768);
+   int32x4_t crr = vshrq_n_s32(vaddq_s32(vmulq_s32(cr, vdupq_n_s32(91881)), c32768), 16);
+   int32x4_t cbb = vshrq_n_s32(vaddq_s32(vmulq_s32(cb, vdupq_n_s32(116130)), c32768), 16);
+   int32x4_t crg = vmulq_s32(cr, vdupq_n_s32(-46802));
+   int32x4_t cbg = vaddq_s32(vmulq_s32(cb, vdupq_n_s32(-22554)), c32768);
+   int32x4_t cg = vshrq_n_s32(vaddq_s32(cbg, crg), 16);
+   int32x4_t r = vaddq_s32(yy, crr);
+   int32x4_t g = vaddq_s32(yy, cg);
+   int32x4_t b = vaddq_s32(yy, cbb);
+   const int32x4_t z = vdupq_n_s32(0);
+   const int32x4_t m = vdupq_n_s32(255);
+   *ro = vminq_s32(vmaxq_s32(r, z), m);
+   *go = vminq_s32(vmaxq_s32(g, z), m);
+   *bo = vminq_s32(vmaxq_s32(b, z), m);
+}
+
+static uint8x8_t stbi__dex_pack8(int32x4_t lo, int32x4_t hi)
+{
+   uint16x8_t h = vcombine_u16(vqmovn_u32(vreinterpretq_u32_s32(lo)),
+                               vqmovn_u32(vreinterpretq_u32_s32(hi)));
+   return vqmovn_u16(h);
+}
+
+static void stbi__dex_YCbCr_to_RGB_row(stbi_uc *out, const stbi_uc *y, const stbi_uc *pcb,
+                                       const stbi_uc *pcr, int count, int step)
+{
+   int i = 0;
+   if (step == 3) {
+      for (; i + 8 <= count; i += 8) {
+         uint8x8_t y8 = vld1_u8(y + i);
+         uint8x8_t cb8 = vld1_u8(pcb + i);
+         uint8x8_t cr8 = vld1_u8(pcr + i);
+         uint16x8_t yu = vmovl_u8(y8);
+         int16x8_t cbs = vreinterpretq_s16_u16(vsubq_u16(vmovl_u8(cb8), vdupq_n_u16(128)));
+         int16x8_t crs = vreinterpretq_s16_u16(vsubq_u16(vmovl_u8(cr8), vdupq_n_u16(128)));
+         int32x4_t rlo, glo, blo, rhi, ghi, bhi;
+         stbi__dex_ycc4_vec(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(yu))),
+                            vmovl_s16(vget_low_s16(cbs)), vmovl_s16(vget_low_s16(crs)),
+                            &rlo, &glo, &blo);
+         stbi__dex_ycc4_vec(vreinterpretq_s32_u32(vmovl_high_u16(yu)),
+                            vmovl_s16(vget_high_s16(cbs)), vmovl_s16(vget_high_s16(crs)),
+                            &rhi, &ghi, &bhi);
+         uint8x8_t r8 = stbi__dex_pack8(rlo, rhi);
+         uint8x8_t g8 = stbi__dex_pack8(glo, ghi);
+         uint8x8_t b8 = stbi__dex_pack8(blo, bhi);
+         uint8x8x3_t o;
+         o.val[0] = r8; o.val[1] = g8; o.val[2] = b8;
+         vst3_u8(out, o);
+         out += 24;
+      }
+   }
+   for (; i < count; ++i) {
+      int yy = y[i];
+      int cb = (int)pcb[i] - 128;
+      int cr = (int)pcr[i] - 128;
+      int r = yy + ((91881 * cr + 32768) >> 16);
+      int b = yy + ((116130 * cb + 32768) >> 16);
+      int g = yy + (((-22554 * cb + 32768) + (-46802 * cr)) >> 16);
+      if ((unsigned)r > 255) r = r < 0 ? 0 : 255;
+      if ((unsigned)g > 255) g = g < 0 ? 0 : 255;
+      if ((unsigned)b > 255) b = b < 0 ? 0 : 255;
+      out[0] = (stbi_uc)r; out[1] = (stbi_uc)g; out[2] = (stbi_uc)b;
+      if (step == 4) out[3] = 255;
+      out += step;
+   }
+}
+
+static stbi_uc *stbi__dex_resample_row_hv_2(stbi_uc *out, stbi_uc *in_near, stbi_uc *in_far,
+                                            int w, int hs)
+{
+   STBI_NOTUSED(hs);
+   if (w == 1) {
+      out[0] = out[1] = (stbi_uc)((4 * (3 * in_near[0] + in_far[0]) + 8) >> 4);
+      return out;
+   }
+   int t1 = 3 * in_near[0] + in_far[0];
+   out[0] = (stbi_uc)((t1 * 4 + 8) >> 4);
+   int i = 1;
+   for (; i + 8 <= w; i += 8) {
+      uint8x8_t n0 = vld1_u8(in_near + i - 1);
+      uint8x8_t f0 = vld1_u8(in_far + i - 1);
+      uint8x8_t n1 = vld1_u8(in_near + i);
+      uint8x8_t f1 = vld1_u8(in_far + i);
+      uint16x8_t t0 = vaddq_u16(vaddq_u16(vshll_n_u8(n0, 1), vmovl_u8(n0)), vmovl_u8(f0));
+      uint16x8_t tv = vaddq_u16(vaddq_u16(vshll_n_u8(n1, 1), vmovl_u8(n1)), vmovl_u8(f1));
+      uint16x8_t odd = vaddq_u16(vaddq_u16(vaddq_u16(t0, vshlq_n_u16(t0, 1)), tv),
+                                 vdupq_n_u16(7));
+      uint16x8_t even = vaddq_u16(vaddq_u16(vaddq_u16(tv, vshlq_n_u16(tv, 1)), t0),
+                                  vdupq_n_u16(8));
+      uint8x8x2_t o;
+      o.val[0] = vmovn_u16(vshrq_n_u16(odd, 4));
+      o.val[1] = vmovn_u16(vshrq_n_u16(even, 4));
+      vst2_u8(out + i * 2 - 1, o);
+   }
+   for (; i < w; ++i) {
+      int a = 3 * in_near[i - 1] + in_far[i - 1];
+      int b = 3 * in_near[i] + in_far[i];
+      out[i * 2 - 1] = (stbi_uc)((3 * a + b + 7) >> 4);
+      out[i * 2] = (stbi_uc)((3 * b + a + 8) >> 4);
+   }
+   int last = 3 * in_near[w - 1] + in_far[w - 1];
+   out[w * 2 - 1] = (stbi_uc)((last * 4 + 7) >> 4);
+   return out;
+}
+#endif
+
 // set up the kernels
 static void stbi__setup_jpeg(stbi__jpeg *j)
 {
@@ -3968,6 +4238,10 @@ static void stbi__setup_jpeg(stbi__jpeg *j)
    j->idct_block_kernel = stbi__idct_simd;
    j->YCbCr_to_RGB_kernel = stbi__YCbCr_to_RGB_simd;
    j->resample_row_hv_2_kernel = stbi__resample_row_hv_2_simd;
+#endif
+#if defined(__ARM_NEON)
+   j->YCbCr_to_RGB_kernel = stbi__dex_YCbCr_to_RGB_row;
+   j->resample_row_hv_2_kernel = stbi__dex_resample_row_hv_2;
 #endif
 }
 

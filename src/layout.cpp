@@ -5,7 +5,10 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <string>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace dexter {
 namespace {
@@ -192,6 +195,23 @@ std::pair<int, int> patch_under(float x, float y, int gh_tok, int gw_tok) {
   return {row, col};
 }
 
+// Bounded per-thread memoization of tokenizer results. Task prompts repeat for
+// every fire of an action and timestamp strings come from a finite set
+// ("<0.00 seconds>".."<2.00 seconds>").
+const std::vector<int>& cached_encode(const Tokenizer& tok, const std::string& text,
+                                      bool is_task) {
+  static thread_local std::unordered_map<std::string, std::vector<int>> task_cache;
+  static thread_local std::unordered_map<std::string, std::vector<int>> ts_cache;
+  auto& cache = is_task ? task_cache : ts_cache;
+  auto it = cache.find(text);
+  if (it != cache.end()) return it->second;
+  std::vector<int> ids = tok.encode(text);
+  const size_t cap = is_task ? 64 : 1024;
+  if (cache.size() >= cap) cache.clear();
+  auto res = cache.emplace(text, std::move(ids));
+  return res.first->second;
+}
+
 }  // namespace
 
 const std::vector<std::pair<int, int>>& served_grids() {
@@ -334,6 +354,71 @@ bool build_layout(const LayoutInputs& in, Preprocessed& out, std::string* err) {
 
   int pos = 0;
   int text_count = 0;
+  int32_t* dummy = nullptr;
+  (void)dummy;
+
+  // SmolVLANewLineProcessor ensures the task description ends with a newline
+  // before it reaches the tokenizer (golden layouts include the trailing 198).
+  std::string prompt_text = in.task;
+  if (prompt_text.empty() || prompt_text.back() != '\n') prompt_text.push_back('\n');
+  const std::vector<int>& prompt_ids = cached_encode(*in.tokenizer, prompt_text, true);
+  if (prompt_ids.empty()) {
+    if (err) *err = "tokenizer produced no prompt tokens";
+    return false;
+  }
+  out.prompt_len = static_cast<int>(prompt_ids.size());
+
+  int vision_start = in.tokenizer->added_token_id("<|vision_start|>");
+  int vision_end = in.tokenizer->added_token_id("<|vision_end|>");
+  if (vision_start < 0 || vision_end < 0) {
+    if (err) *err = "tokenizer lacks vision start/end tokens";
+    return false;
+  }
+
+  const int frame_tokens = frame_gh_tok * frame_gw_tok;
+  const int fovea_tokens = fovea_gh_tok * fovea_gw_tok;
+
+  // Histories: official obs_frame_dt -> rebase_obs_dt pipeline in float32.
+  std::vector<float> tf(n_states);
+  for (int i = 0; i < n_states; ++i) tf[i] = static_cast<float>(in.times[i]);
+  std::vector<float> odt(n_states);
+  const double last_t = static_cast<double>(tf[n_states - 1]);
+  for (int i = 0; i < n_states; ++i) {
+    odt[i] = static_cast<float>(static_cast<double>(tf[i]) - last_t);
+  }
+  const float odt0 = odt[0];
+  std::vector<float> rebased(n_states);
+  for (int i = 0; i < n_states; ++i) rebased[i] = odt[i] - odt0;
+
+  // Pre-tokenize timestamp strings from the bounded cache and count slots.
+  std::vector<const std::vector<int>*> ts_per_row(n_states, nullptr);
+  int ts_tokens = 0;
+  int ts_rows = 0;
+  for (int row = 0; row < n_states; ++row) {
+    int rows_before_newest = n_states - 1 - row;
+    if (rows_before_newest > 0 && ((rows_before_newest - kActionOffset) % kChunkSize) == 0) {
+      char tsbuf[64];
+      std::snprintf(tsbuf, sizeof(tsbuf), "<%.2f seconds>", static_cast<double>(rebased[row]));
+      const std::vector<int>& ids = cached_encode(*in.tokenizer, std::string(tsbuf), false);
+      if (ids.empty()) {
+        if (err) *err = "tokenizer produced no ids for timestamp";
+        return false;
+      }
+      ts_per_row[static_cast<size_t>(row)] = &ids;
+      ts_tokens += static_cast<int>(ids.size());
+      ++ts_rows;
+    }
+  }
+
+  const int total_tokens = out.prompt_len + 4 + frame_tokens + fovea_tokens + n_states +
+                           ts_tokens + ts_rows + 4;
+  out.token_ids.reserve(static_cast<size_t>(total_tokens));
+  out.segment.reserve(static_cast<size_t>(total_tokens));
+  out.index.reserve(static_cast<size_t>(total_tokens));
+  out.positions.reserve(static_cast<size_t>(total_tokens) * 3);
+  out.image_positions.reserve(static_cast<size_t>(total_tokens) * 2);
+  out.image_sizes.reserve(static_cast<size_t>(total_tokens) * 2);
+
   auto push_token = [&](int seg, int idx, int t, int h, int w, float ipx, float ipy, float isx,
                         float isy) {
     out.segment.push_back(seg);
@@ -355,77 +440,62 @@ bool build_layout(const LayoutInputs& in, Preprocessed& out, std::string* err) {
       ++pos;
     }
   };
+  auto add_text_one = [&](int id) {
+    out.token_ids.push_back(static_cast<int32_t>(id));
+    int t = pos;
+    push_token(kSegText, text_count, t, t, t, 0.0f, 0.0f, 0.0f, 0.0f);
+    ++text_count;
+    ++pos;
+  };
 
-  // SmolVLANewLineProcessor ensures the task description ends with a newline
-  // before it reaches the tokenizer (golden layouts include the trailing 198).
-  std::string prompt_text = in.task;
-  if (prompt_text.empty() || prompt_text.back() != '\n') prompt_text.push_back('\n');
-  std::vector<int> prompt_ids = in.tokenizer->encode(prompt_text);
-  if (prompt_ids.empty()) {
-    if (err) *err = "tokenizer produced no prompt tokens";
-    return false;
-  }
-  out.prompt_len = static_cast<int>(prompt_ids.size());
   add_text(prompt_ids);
 
-  int vision_start = in.tokenizer->added_token_id("<|vision_start|>");
-  int vision_end = in.tokenizer->added_token_id("<|vision_end|>");
-  if (vision_start < 0 || vision_end < 0) {
-    if (err) *err = "tokenizer lacks vision start/end tokens";
-    return false;
-  }
-
   // Frame image group.
-  add_text({vision_start});
+  add_text_one(vision_start);
   const int frame_start = pos;
-  const std::array<float, 4> frame_box{0.0f, 0.0f, 1.0f, 1.0f};
-  PatchGeometry frame_geom = build_patch_geometry(frame_gh_tok, frame_gw_tok, frame_box);
-  const int frame_tokens = frame_gh_tok * frame_gw_tok;
-  for (int i = 0; i < frame_tokens; ++i) {
-    int row = i / frame_gw_tok;
-    int col = i % frame_gw_tok;
-    push_token(kSegFrame, i, frame_start, frame_start + row, frame_start + col, frame_geom.cx[i],
-               frame_geom.cy[i], frame_geom.sx[i], frame_geom.sy[i]);
+  const float frame_sx = 1.0f / static_cast<float>(frame_gw_tok);
+  const float frame_sy = 1.0f / static_cast<float>(frame_gh_tok);
+  {
+    int i = 0;
+    for (int row = 0; row < frame_gh_tok; ++row) {
+      const float fy = static_cast<float>(row);
+      const float cy = (fy + 0.5f) * frame_sy;
+      for (int col = 0; col < frame_gw_tok; ++col, ++i) {
+        const float fx = static_cast<float>(col);
+        const float cx = (fx + 0.5f) * frame_sx;
+        push_token(kSegFrame, i, frame_start, frame_start + row, frame_start + col, cx, cy,
+                   frame_sx, frame_sy);
+      }
+    }
   }
   pos += std::max(frame_gh_tok, frame_gw_tok);
-  add_text({vision_end});
+  add_text_one(vision_end);
 
   // Fovea image group, positioned through the frame span.
-  add_text({vision_start});
-  PatchGeometry fovea_geom = build_patch_geometry(fovea_gh_tok, fovea_gw_tok, in.fovea_box);
-  const int fovea_tokens = fovea_gh_tok * fovea_gw_tok;
-  for (int i = 0; i < fovea_tokens; ++i) {
-    auto [row, col] = patch_under(fovea_geom.cx[i], fovea_geom.cy[i], frame_gh_tok, frame_gw_tok);
-    push_token(kSegFovea, i, frame_start, frame_start + row, frame_start + col, fovea_geom.cx[i],
-               fovea_geom.cy[i], fovea_geom.sx[i], fovea_geom.sy[i]);
+  add_text_one(vision_start);
+  {
+    const std::array<float, 4> box = in.fovea_box;
+    const float fovea_sx = box[2] / static_cast<float>(fovea_gw_tok);
+    const float fovea_sy = box[3] / static_cast<float>(fovea_gh_tok);
+    int i = 0;
+    for (int row = 0; row < fovea_gh_tok; ++row) {
+      const float fy = static_cast<float>(row);
+      const float cy = box[1] + (fy + 0.5f) * fovea_sy;
+      for (int col = 0; col < fovea_gw_tok; ++col, ++i) {
+        const float fx = static_cast<float>(col);
+        const float cx = box[0] + (fx + 0.5f) * fovea_sx;
+        auto [fr, fc] = patch_under(cx, cy, frame_gh_tok, frame_gw_tok);
+        push_token(kSegFovea, i, frame_start, frame_start + fr, frame_start + fc, cx, cy,
+                   fovea_sx, fovea_sy);
+      }
+    }
   }
   pos += std::max(fovea_gh_tok, fovea_gw_tok);
-  add_text({vision_end});
-
-  // Histories: official obs_frame_dt -> rebase_obs_dt pipeline in float32.
-  std::vector<float> tf(n_states);
-  for (int i = 0; i < n_states; ++i) tf[i] = static_cast<float>(in.times[i]);
-  std::vector<float> odt(n_states);
-  const double last_t = static_cast<double>(tf[n_states - 1]);
-  for (int i = 0; i < n_states; ++i) {
-    odt[i] = static_cast<float>(static_cast<double>(tf[i]) - last_t);
-  }
-  const float odt0 = odt[0];
-  std::vector<float> rebased(n_states);
-  for (int i = 0; i < n_states; ++i) rebased[i] = odt[i] - odt0;
+  add_text_one(vision_end);
 
   for (int row = 0; row < n_states; ++row) {
-    int rows_before_newest = n_states - 1 - row;
-    if (rows_before_newest > 0 && ((rows_before_newest - kActionOffset) % kChunkSize) == 0) {
-      char tsbuf[64];
-      std::snprintf(tsbuf, sizeof(tsbuf), "<%.2f seconds>", static_cast<double>(rebased[row]));
-      std::vector<int> ts_ids = in.tokenizer->encode(tsbuf);
-      if (ts_ids.empty()) {
-        if (err) *err = "tokenizer produced no ids for timestamp";
-        return false;
-      }
-      add_text(ts_ids);
-    }
+    const std::vector<int>* ts = ts_per_row[static_cast<size_t>(row)];
+    if (ts != nullptr) add_text(*ts);
     auto [r, c] = patch_under(in.states[row][0], in.states[row][1], frame_gh_tok, frame_gw_tok);
     push_token(kSegState, row, frame_start, frame_start + r, frame_start + c, 0.0f, 0.0f, 0.0f,
                0.0f);
