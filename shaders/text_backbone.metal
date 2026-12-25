@@ -505,6 +505,92 @@ kernel void gdn_conv_silu_v2(
     }
 }
 
+// Fused causal conv1d + SiLU + L2 norm scales for the int8 path.
+// Grid (48, ceil(T/16)), one 32-lane warp per threadgroup; warps 0..15 handle
+// q heads, 16..31 k heads, 32..47 v heads (128 channels each, 4 dims/lane).
+// Bit-exact with gdn_conv_silu_v2 outputs and gdn_qk_l2_scale norms.
+kernel void gdn_conv_silu_l2(
+    device const half* mixed [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device half* out_qk [[buffer(2)]],
+    device half* out_v [[buffer(3)]],
+    device float* qk_scale [[buffer(5)]],
+    constant ConvParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]
+) {
+    const int tx = int(tgid.x);
+    const bool is_v = tx >= 32;
+    const bool is_q = tx < 16;
+    const int h = is_v ? (tx - 32) : (is_q ? tx : (tx - 16));
+    const int base = is_q ? (h * 128) : (is_v ? (4096 + h * 128) : (2048 + h * 128));
+    float w0[4], w1[4], w2[4], w3[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = base + int(lane) + 32 * i;
+        w0[i] = float(w[(size_t)c * 4u + 0u]);
+        w1[i] = float(w[(size_t)c * 4u + 1u]);
+        w2[i] = float(w[(size_t)c * 4u + 2u]);
+        w3[i] = float(w[(size_t)c * 4u + 3u]);
+    }
+    const int t0 = int(tgid.y) * 16;
+    float a0[4] = {0, 0, 0, 0}, a1[4] = {0, 0, 0, 0}, a2[4] = {0, 0, 0, 0};
+    if (t0 >= 3) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = base + int(lane) + 32 * i;
+            a0[i] = float(mixed[(size_t)(t0 - 3) * (size_t)p.C + (size_t)c]);
+        }
+    }
+    if (t0 >= 2) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = base + int(lane) + 32 * i;
+            a1[i] = float(mixed[(size_t)(t0 - 2) * (size_t)p.C + (size_t)c]);
+        }
+    }
+    if (t0 >= 1) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = base + int(lane) + 32 * i;
+            a2[i] = float(mixed[(size_t)(t0 - 1) * (size_t)p.C + (size_t)c]);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const int t = t0 + j;
+        if (t >= p.T) break;
+        float yf[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = base + int(lane) + 32 * i;
+            const float a3 = float(mixed[(size_t)t * (size_t)p.C + (size_t)c]);
+            const float acc = w0[i] * a0[i] + w1[i] * a1[i] + w2[i] * a2[i] + w3[i] * a3;
+            const float ch = float(half(acc));
+            const half y = half(ch / (1.0f + fast::exp(-ch)));
+            if (is_v) {
+                out_v[(size_t)t * 2048u + (size_t)(h * 128 + int(lane) + 32 * i)] = y;
+            } else {
+                out_qk[(size_t)t * 4096u + (size_t)c] = y;
+            }
+            yf[i] = float(y);
+            a0[i] = a1[i];
+            a1[i] = a2[i];
+            a2[i] = a3;
+        }
+        if (!is_v) {
+            float ss = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) ss += yf[i] * yf[i];
+            ss = simd_sum(ss);
+            if (lane == 0u) {
+                const float inv = rsqrt(ss + 1e-6f);
+                qk_scale[((size_t)t * 16u + (size_t)h) * 2u + (is_q ? 0u : 1u)] = inv;
+            }
+        }
+    }
+}
+
 struct GdnGateParams {
     int T;
 };
@@ -540,6 +626,57 @@ kernel void gdn_gates(
         const float sp = a > 20.0f ? a : log(1.0f + exp(a));
         const float log_decay = -exp(A_log[o]) * sp;
         decay[(size_t)t * 16u + (size_t)o] = exp(log_decay);
+    }
+}
+
+// 4-token-per-warp GDN gates: reuses each weight load across 4 tokens while
+// keeping the exact per-token k-ascending accumulation order and output math
+// of gdn_gates (bit-exact). Grid ceil(T/4), 32 threads.
+kernel void gdn_gates4(
+    device const half* x [[buffer(0)]],
+    device const half* w_b [[buffer(1)]],
+    device const half* w_a [[buffer(2)]],
+    device const float* A_log [[buffer(3)]],
+    device const float* dt_bias [[buffer(4)]],
+    device float* beta [[buffer(5)]],
+    device float* decay [[buffer(6)]],
+    constant GdnGateParams& p [[buffer(7)]],
+    uint tg [[threadgroup_position_in_grid]],
+    uint n [[thread_index_in_threadgroup]]
+) {
+    const int t0 = int(tg) * 4;
+    if (t0 >= p.T) return;
+    const bool is_b = (n < 16u);
+    const uint o = is_b ? n : (n - 16u);
+    device const half* wr = (is_b ? w_b : w_a) + (size_t)o * 1024u;
+    const int t1 = min(t0 + 1, p.T - 1);
+    const int t2 = min(t0 + 2, p.T - 1);
+    const int t3 = min(t0 + 3, p.T - 1);
+    device const half* x0 = x + (size_t)t0 * 1024u;
+    device const half* x1 = x + (size_t)t1 * 1024u;
+    device const half* x2 = x + (size_t)t2 * 1024u;
+    device const half* x3 = x + (size_t)t3 * 1024u;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int k = 0; k < 1024; ++k) {
+        const float wv = float(wr[k]);
+        a0 += float(x0[k]) * wv;
+        a1 += float(x1[k]) * wv;
+        a2 += float(x2[k]) * wv;
+        a3 += float(x3[k]) * wv;
+    }
+    float av[4] = {a0, a1, a2, a3};
+    for (int u = 0; u < 4; ++u) {
+        const int tt = t0 + u;
+        if (tt >= p.T) break;
+        const float h = float(half(av[u]));
+        if (is_b) {
+            beta[(size_t)tt * 16u + (size_t)o] = 1.0f / (1.0f + exp(-h));
+        } else {
+            const float a = h + dt_bias[o];
+            const float sp = a > 20.0f ? a : log(1.0f + exp(a));
+            const float log_decay = -exp(A_log[o]) * sp;
+            decay[(size_t)tt * 16u + (size_t)o] = exp(log_decay);
+        }
     }
 }
 
@@ -1599,6 +1736,7 @@ kernel void rmsnorm_centred_add_fwht_q_1024(
     device int8_t* out_q [[buffer(3)]],
     device float* x_scale [[buffer(4)]],
     constant NormParams& p [[buffer(5)]],
+    device half* out [[buffer(6)]],
     uint tid [[thread_index_in_threadgroup]],
     uint row [[threadgroup_position_in_grid]]
 ) {
@@ -1634,6 +1772,7 @@ kernel void rmsnorm_centred_add_fwht_q_1024(
     for (int i = 0; i < 8; ++i) {
         const int d = int(tid) + 128 * i;
         const half yh = half(xv[i] * r * (1.0f + w[d]));
+        if (p.pad0 != 0) out[(size_t)row * 1024u + (size_t)d] = yh;
         yv[i] = float(yh);
     }
     // Element index within each 256-block = tid + 128*s (bits 0..6 = tid,
