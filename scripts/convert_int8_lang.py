@@ -14,15 +14,23 @@ weights (W8A8) for the big language-backbone linear layers:
 Tiny in_proj_a / in_proj_b (16x1024) are left to the fp16 path.
 
 Quantization: per-output-channel symmetric
-  scale_w[n] = max_k |w_f16[n,k]| / 127      (stored as float32)
-  q[n,k]     = clamp(rint(w_f16[n,k] / scale_w[n]), -127, 127)   (int8, RNE)
+  scale_w[n] = max_k |w_rot[n,k]| / 127      (stored as float32)
+  q[n,k]     = clamp(rint(w_rot[n,k] / scale_w[n]), -127, 127)   (int8, RNE)
+
+Optional offline block-wise FWHT rotation (--fwht-block 128|256, default 256):
+  w_rot = blockdiag(H_B) w, where H_B is the orthonormal Walsh-Hadamard
+  matrix (H_B^T H_B = I, symmetric) applied along K within each block of B
+  elements. The runtime applies the same FWHT to each activation token block
+  before per-token symmetric int8 quantization, so x_rot . w_rot = x . w while
+  spreading channel outliers over the whole block (K is divisible by 256 for
+  every backbone linear). --fwht-block 0 keeps the unrotated per-row scheme.
 
 Sidecar format (little-endian, all offsets from start of file, 64-byte aligned
 data section; layout mirrors weights.bin so it can be mmap'd):
   magic      8 bytes  "DXI8LANG"
   u32        version = 1
   u32        n_tensors
-  u32        quant_mode = 1 (symmetric per-output-channel int8, clamped +-127)
+  u32        quant_mode = 1 (unrotated), 3 (FWHT B=256)
   u32        reserved = 0
   per tensor:
     u32      name_len
@@ -218,10 +226,33 @@ def cross_check_manifest(manifest_path: str, entries, data_start: int):
         raise ValueError("manifest and weights.bin share no tensor names")
 
 
-def quantize_fp16_rows_numpy(raw: bytes, n: int, k: int):
+def fwht_inplace_rows_numpy(w, block: int):
+    """Block-wise orthonormal FWHT along the last axis (in place on float32 array)."""
     import numpy as np
 
-    w = np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(n, k)
+    if block <= 0:
+        return w
+    n, k = w.shape
+    if k % block != 0:
+        raise ValueError(f"K={k} not divisible by fwht block {block}")
+    a = w.reshape(n, k // block, block)
+    h = 1
+    while h < block:
+        a = a.reshape(n, k // block, block // (2 * h), 2, h)
+        x = a[..., 0, :].copy()
+        y = a[..., 1, :].copy()
+        a[..., 0, :] = x + y
+        a[..., 1, :] = x - y
+        h *= 2
+    return a.reshape(n, k) * np.float32(1.0 / np.sqrt(block))
+
+
+def quantize_fp16_rows_numpy(raw: bytes, n: int, k: int, fwht_block: int = 0):
+    import numpy as np
+
+    w = np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(n, k).copy()
+    if fwht_block:
+        w = fwht_inplace_rows_numpy(w, fwht_block)
     amax = np.abs(w).max(axis=1) if k > 0 else np.zeros(n, dtype=np.float32)
     scale = (amax / np.float32(127.0)).astype(np.float32)
     inv = np.where(scale > 0, np.float32(1.0) / scale, np.float32(0.0)).astype(np.float32)
@@ -229,21 +260,39 @@ def quantize_fp16_rows_numpy(raw: bytes, n: int, k: int):
     return q.tobytes(), scale.astype("<f4").tobytes()
 
 
-def quantize_fp16_rows_stdlib(raw: bytes, n: int, k: int):
+def quantize_fp16_rows_stdlib(raw: bytes, n: int, k: int, fwht_block: int = 0):
     """Pure-stdlib fallback (slow): struct/array based per-row quantize."""
+    import math
     from array import array
 
+    if fwht_block and k % fwht_block != 0:
+        raise ValueError(f"K={k} not divisible by fwht block {fwht_block}")
     out_q = bytearray(n * k)
     out_s = bytearray(n * 4)
     half = array("e")
     half.frombytes(raw)
     if sys.byteorder != "little":
         half.byteswap()
+    inv_sqrt_b = 1.0 / math.sqrt(fwht_block) if fwht_block else 1.0
     for i in range(n):
-        row = half[i * k : (i + 1) * k]
+        row = [float(v) for v in half[i * k : (i + 1) * k]]
+        if fwht_block:
+            B = fwht_block
+            for base in range(0, k, B):
+                h = 1
+                while h < B:
+                    for j0 in range(0, B, 2 * h):
+                        for jj in range(h):
+                            u = row[base + j0 + jj]
+                            v = row[base + j0 + jj + h]
+                            row[base + j0 + jj] = u + v
+                            row[base + j0 + jj + h] = u - v
+                    h *= 2
+                for jj in range(B):
+                    row[base + jj] *= inv_sqrt_b
         amax = 0.0
         for v in row:
-            a = abs(float(v))
+            a = abs(v)
             if a > amax:
                 amax = a
         scale = amax / 127.0
@@ -253,7 +302,7 @@ def quantize_fp16_rows_stdlib(raw: bytes, n: int, k: int):
         struct.pack_into("<f", out_s, i * 4, scale32)
         base = i * k
         for j, v in enumerate(row):
-            r = float(v) * inv
+            r = v * inv
             # round-to-nearest-even (Python max/round semantics near .5)
             q = int(round(r))
             if q > 127:
@@ -264,9 +313,18 @@ def quantize_fp16_rows_stdlib(raw: bytes, n: int, k: int):
     return bytes(out_q), bytes(out_s)
 
 
-def convert(weights_path, manifest_path, out_path, skip_patterns):
+def fwht_quant_mode(fwht_block: int) -> int:
+    if fwht_block == 0:
+        return 1
+    if fwht_block == 256:
+        return 3
+    raise ValueError(f"unsupported fwht block {fwht_block} (use 0 or 256)")
+
+
+def convert(weights_path, manifest_path, out_path, skip_patterns, fwht_block=256):
     data_start, entries = read_weights_header(weights_path)
     cross_check_manifest(manifest_path, entries, data_start)
+    quant_mode = fwht_quant_mode(fwht_block)
 
     try:
         import numpy as np  # noqa: F401
@@ -314,9 +372,9 @@ def convert(weights_path, manifest_path, out_path, skip_patterns):
             if len(raw) != n * k * 2:
                 raise ValueError(f"truncated weights for {name}")
             if use_numpy:
-                qbytes, sbytes = quantize_fp16_rows_numpy(raw, n, k)
+                qbytes, sbytes = quantize_fp16_rows_numpy(raw, n, k, fwht_block)
             else:
-                qbytes, sbytes = quantize_fp16_rows_stdlib(raw, n, k)
+                qbytes, sbytes = quantize_fp16_rows_stdlib(raw, n, k, fwht_block)
             data_off = cursor
             cursor = (cursor + len(qbytes) + 63) // 64 * 64
             scale_off = cursor
@@ -342,7 +400,7 @@ def convert(weights_path, manifest_path, out_path, skip_patterns):
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     hdr = bytearray()
     hdr += MAGIC
-    hdr += struct.pack("<IIII", VERSION, len(out_entries), QUANT_MODE, 0)
+    hdr += struct.pack("<IIII", VERSION, len(out_entries), quant_mode, 0)
     for ent, ne in zip(out_entries, names_enc):
         hdr += struct.pack("<I", len(ne)) + ne
         hdr += struct.pack("<I", len(ent["shape"]))
@@ -398,10 +456,17 @@ def main():
         default="",
         help="comma-separated patterns to omit (all, <op>, layerN, layerN.<op>, gdn, attn, mlp; default none)",
     )
+    ap.add_argument(
+        "--fwht-block",
+        type=int,
+        default=256,
+        choices=[0, 256],
+        help="block-wise offline FWHT rotation on K (0=off, default 256; runtime supports B=256)",
+    )
     args = ap.parse_args()
     manifest = args.manifest or os.path.join(os.path.dirname(args.weights), "manifest.json")
     tmp_out = args.out + ".tmp"
-    convert(args.weights, manifest, tmp_out, parse_skip_patterns(args.skip))
+    convert(args.weights, manifest, tmp_out, parse_skip_patterns(args.skip), args.fwht_block)
     os.replace(tmp_out, args.out)
 
 

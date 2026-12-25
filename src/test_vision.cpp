@@ -376,9 +376,15 @@ int main(int argc, char** argv) {
     // enforced by dexter_parity/check_parity. FP16 path keeps strict limits.
     bool int8_mode = false;
     {
+      auto truthy = [](const char* s) {
+        if (!s) return false;
+        std::string v(s);
+        return !(v.empty() || v == "0" || v == "false" || v == "off");
+      };
+      const bool force_fp16 = truthy(std::getenv("DEXTER_FP16"));
       const char* e = std::getenv("DEXTER_VISION_INT8");
-      bool want = e && !(std::string(e).empty() || std::string(e) == "0" ||
-                         std::string(e) == "false" || std::string(e) == "off");
+      const bool explicit_int8 = (e && std::string(e).size() > 0);
+      bool want = force_fp16 ? false : (explicit_int8 ? truthy(e) : true);
       std::string sp;
       if (const char* p = std::getenv("DEXTER_VISION_INT8_PATH")) sp = p;
       if (sp.empty()) {
@@ -386,7 +392,29 @@ int main(int argc, char** argv) {
         sp = (sl == std::string::npos ? std::string(".") : weights_path.substr(0, sl)) +
              "/weights_i8_vision.bin";
       }
-      if (want && access(sp.c_str(), R_OK) == 0) int8_mode = true;
+      bool rotated = false;
+      if (access(sp.c_str(), R_OK) == 0) {
+        FILE* f = std::fopen(sp.c_str(), "rb");
+        if (f) {
+          uint8_t hdr[28] = {0};
+          size_t n = std::fread(hdr, 1, sizeof(hdr), f);
+          std::fclose(f);
+          if (n >= 28 && std::memcmp(hdr, "DXT1I8V\0", 8) == 0) {
+            uint32_t ver = 0, block = 0;
+            std::memcpy(&ver, hdr + 8, 4);
+            std::memcpy(&block, hdr + 16, 4);
+            rotated = (ver == 2 && block == 256);
+          }
+        }
+      }
+      if (want && access(sp.c_str(), R_OK) == 0 &&
+          (explicit_int8 || force_fp16 == false && rotated)) {
+        if (explicit_int8 && !truthy(e)) {
+          int8_mode = false;
+        } else {
+          int8_mode = true;
+        }
+      }
     }
     const double max_abs_limit = int8_mode ? 0.60 : 0.03;
     const double cos_limit = int8_mode ? 0.9980 : 0.9999;

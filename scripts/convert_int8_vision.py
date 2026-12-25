@@ -5,7 +5,8 @@ Stdlib only. Reads weights.bin + manifest.json (produced by convert_dexter.py)
 and writes a self-describing sidecar with symmetric int8 weights and f32
 per-output-row scales:
 
-  MAGIC "DXT1I8V\\0" | u32 version=1 | u32 ntensors
+  MAGIC "DXT1I8V\\0" | u32 version=2 | u32 ntensors | u32 fwht_block | u32 reserved
+  (version=1 is the legacy unrotated format without the fwht_block field)
   per tensor:
     u32 name_len, name bytes
     u32 ndim, u64 dims[ndim]          (weight shape [N, K])
@@ -15,8 +16,13 @@ per-output-row scales:
   data section: 64-byte aligned int8 blobs and 64-byte aligned f32 scale blobs.
 
 Quantization policy per output channel (row of weight [N, K]):
-  scale = max|row| / 127 (stored f32)
-  q = clamp(round_nearest_even(w / scale), -127, 127)  (0 row -> scale 0, q 0)
+  scale = max|w_rot row| / 127 (stored f32)
+  q = clamp(round_nearest_even(w_rot / scale), -127, 127)  (0 row -> scale 0, q 0)
+
+With --fwht-block 256 (default; 0 disables), w_rot = blockdiag(H_B) w is the
+orthonormal block FWHT along K (H_B symmetric, H_B^T H_B = I); the runtime
+applies the same FWHT to activation blocks before per-row int8 quantization.
+--fwht-block 0 keeps the legacy unrotated per-row quantization.
 
 Only the vision tower linear weights are quantized:
   patch_embed.proj (1536->768)
@@ -61,8 +67,28 @@ def f32(v: float) -> float:
     return struct.unpack("<f", struct.pack("<f", v))[0]
 
 
-def quantize_row(vals, k: int):
+def quantize_row(vals, k: int, fwht_block: int = 0):
     """Symmetric per-row int8 quantization. Returns (bytes[N, K] packed later, scale_f32)."""
+    if fwht_block:
+        import math
+        row = list(vals)
+        B = fwht_block
+        if k % B != 0:
+            raise ValueError(f"K={k} not divisible by fwht block {B}")
+        for base in range(0, k, B):
+            h = 1
+            while h < B:
+                for j0 in range(0, B, 2 * h):
+                    for jj in range(h):
+                        u = row[base + j0 + jj]
+                        v = row[base + j0 + jj + h]
+                        row[base + j0 + jj] = u + v
+                        row[base + j0 + jj + h] = u - v
+                h *= 2
+            invb = 1.0 / math.sqrt(B)
+            for jj in range(B):
+                row[base + jj] *= invb
+        vals = row
     mx = max(vals)
     mn = min(vals)
     max_abs = mx if mx > -mn else -mn
@@ -78,8 +104,33 @@ def quantize_row(vals, k: int):
     return bytes((v & 0xFF) for v in q), scale
 
 
-def quantize_tensor(raw: bytes, n: int, k: int):
+def quantize_tensor(raw: bytes, n: int, k: int, fwht_block: int = 0):
     """Quantize [N, K] fp16 bytes -> (int8 bytes [N, K], scales f32 list [N])."""
+    try:
+        import numpy as np
+
+        w = np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(n, k).copy()
+        if fwht_block:
+            if k % fwht_block != 0:
+                raise ValueError(f"K={k} not divisible by fwht block {fwht_block}")
+            B = fwht_block
+            a = w.reshape(n, k // B, B)
+            h = 1
+            while h < B:
+                a = a.reshape(n, k // B, B // (2 * h), 2, h)
+                x = a[..., 0, :].copy()
+                y = a[..., 1, :].copy()
+                a[..., 0, :] = x + y
+                a[..., 1, :] = x - y
+                h *= 2
+            w = a.reshape(n, k) * np.float32(1.0 / np.sqrt(B))
+        amax = np.abs(w).max(axis=1) if k > 0 else np.zeros(n, dtype=np.float32)
+        scale = (amax / np.float32(127.0)).astype(np.float32)
+        inv = np.where(scale > 0, np.float32(1.0) / scale, np.float32(0.0)).astype(np.float32)
+        q = np.rint(w * inv[:, None]).clip(-127.0, 127.0).astype(np.int8)
+        return q.tobytes(), scale.astype(np.float32).tolist()
+    except ImportError:
+        pass
     fmt = f"<{k}e"
     row_bytes = k * 2
     q_out = bytearray(n * k)
@@ -87,7 +138,7 @@ def quantize_tensor(raw: bytes, n: int, k: int):
     # Slice-unpack per row in C; Python loop only for the quantization math.
     for r in range(n):
         vals = struct.unpack_from(fmt, raw, r * row_bytes)
-        qb, s = quantize_row(vals, k)
+        qb, s = quantize_row(vals, k, fwht_block)
         q_out[r * k : (r + 1) * k] = qb
         scales.append(s)
     return bytes(q_out), scales
@@ -104,6 +155,13 @@ def main():
     ap.add_argument("--weights", default=None, help="weights.bin (default <model-dir>/weights.bin)")
     ap.add_argument("--manifest", default=None, help="manifest.json (default <model-dir>/manifest.json)")
     ap.add_argument("--out", default="/tmp/dexter-i8-vision/weights_i8_vision.bin")
+    ap.add_argument(
+        "--fwht-block",
+        type=int,
+        default=256,
+        choices=[0, 256],
+        help="block-wise offline FWHT rotation on K (0=legacy, default 256; runtime supports B=256)",
+    )
     args = ap.parse_args()
 
     weights_path = args.weights or os.path.join(args.model_dir, "weights.bin")
@@ -144,7 +202,7 @@ def main():
             if len(raw) != expect:
                 print(f"ERROR: truncated read for {name}", file=sys.stderr)
                 return 1
-            qbytes, scales = quantize_tensor(raw, n, k)
+            qbytes, scales = quantize_tensor(raw, n, k, args.fwht_block)
             scale_bytes = struct.pack(f"<{n}f", *scales)
             entries.append(
                 {
@@ -166,7 +224,7 @@ def main():
     # Build header with offsets relative to data_start, then append aligned blobs.
     header = bytearray()
     header += MAGIC
-    header += struct.pack("<II", VERSION, len(entries))
+    header += struct.pack("<IIII", 2, len(entries), int(args.fwht_block), 0)
     rel = 0
     offsets = []
     for e in entries:
