@@ -23,15 +23,20 @@ row is the Python/MLX `dexter-server --device mlx` reference.
 |---|---:|---:|---:|---:|---:|
 | Official MLX server | 149.2 / 153.1 ms | — | 1948.7 MB | baseline | baseline |
 | **dexter-metal FP16** (`DEXTER_FP16=1`) | 122.5 / 123.0 ms | 123.6 / 124.4 ms | **1801–1806 MB** | 19/19, max **0.16 px** | 8/8, max **0.04 px** |
-| **dexter-metal default: FWHT-rotated hybrid W8A8** | **87.0 / 95.0 ms** | **85.4 / 86.0 ms** | **1528–1534 MB** | 19/19, max **0.64 px** | 8/8, max **0.23 px** |
+| **dexter-metal Phase 2.5 default** | 87.0 / 95.0 ms | 85.4 / 86.0 ms | 1528–1534 MB | 19/19, max 0.64 px | 8/8, max 0.23 px |
+| **dexter-metal Phase 3 default** (packed ViT + expanded FWHT W8A8 + single CB) | **80.8 / 87.5 ms** (A/B, shared GPU); **72.96 / 73.65 ms** (500-step quiet) | **72.96 / 73.65 ms** | **1369 MB** | 19/19, max **0.99 px** | 8/8, max **0.28 px** |
 
-Default hybrid (new in Phase 2.5): offline block-wise FWHT (B=256) rotated W8A8 INT8 MPP for
-language MLP + FullAttn `q_proj` (FP16 GDN / `k,v,o`) and vision all blocks + merger (FP16
-`patch_embed`), fused online FWHT+quant kernels, FP32 heads, bit-exact CPU preprocessing
-(1.49 ms). Strict gates all pass: golden 19/19 (gesture/status 19/19 exact, pointer ≤0.64 px),
-recorded WS trace replay 8/8 (0.23 px, 90/90 acks), official `dexter_client` e2e, 500 steps
-with 0.02% RSS growth and 0.55 ms p95−p50 tail, `MTL_SHADER_VALIDATION=1` 5/5 rc 0.
-Full ablation and gate details: `.research/PHASE2_5_RESULTS.md`, `.research/dexter_spec.md`.
+Default hybrid (Phase 3): offline block-wise FWHT (B=256) rotated W8A8 INT8 MPP for language
+MLP + `q_proj` + 17/18 GDN projections (FP16 `k,v,o` plus small GDN layer-1/2 exceptions) and
+vision all blocks + merger (FP16 `patch_embed`), packed frame+fovea ViT pass, fused online
+FWHT+quant/epilogue kernels, FP32 heads, bit-exact CPU preprocessing (1.5 ms), and a single
+Metal command buffer per step. Strict gates all pass: golden 19/19 (gesture/status exact,
+pointer max 0.99 px), recorded WS trace replay 8/8 (0.28 px, 90/90 acks), official
+`dexter_client` e2e, open-skydive wire test, 500 steps (p50 72.96 / p95 73.65 ms, 0.25% RSS
+growth, peak 1369 MB), `MTL_SHADER_VALIDATION=1` 5/5 rc 0. Phase 3 2.04× official MLX on
+quiet 500-step p50 (149.2 → 72.96 ms); the sub-60 ms stretch remains open (see dead ends).
+Full ablation and gate details: `.research/PHASE2_5_RESULTS.md`, `.research/PHASE3_RESULTS.md`,
+`.research/dexter_spec.md`.
 
 ## Architecture
 

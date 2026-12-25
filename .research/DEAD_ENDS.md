@@ -42,3 +42,26 @@
 - **FP16 RSS anomaly fixed** (`p25_rss_fix`): 3430.6 → 1806 MB by releasing per-tensor source mmap
   pages while staging Metal buffers and unmapping weights.bin after init (heads copied to heap);
   FP16 fallback now 122.47/123.01 ms, 1800.9 MB peak, replay 0.0385 px.
+
+## Phase 3 dead ends (Sub-60 ms push)
+- **Chunkwise parallel GDN (chunk 32 WY, 2 kernels)**: numerically acceptable but 8.7 ms precompute
+  + 13.9 ms chunk state = 22.6 ms vs 14.1 ms sequential recurrence → language 54.5 ms (+8.5 ms).
+  Reverted. Direct recurrence alternatives (8-lane/row, warp 4-lane, no-shared barrier-free,
+  stride-36, cached-k, wider groups) all slower (+0.2 to +6 ms).
+- **INT8 ViT attention**: int8×int8 QK + FP16 PV gave pair 25.36→24.65 ms (−0.8 ms) but flipped
+  drag_slider_f001 pointer 111.7 px; INT8 QK+PV gross −1.5 ms minus 0.6–0.7 ms V-quant left
+  <1 ms net and failed parity risk. Attention tile/barrier variants (BQ16/32/64, BK64/128, SG4/8/16,
+  stride 128–140, 2-barrier variant) neutral or slower; standalone RoPE is bandwidth-bound.
+- **Expanding W8A8 to FullAttn k/v/o / more GDN ops**: only −0.7 to −1.0 ms language and flips
+  drag_slider_f001 ~111–122 px in golden (near-tie soft-argmax); only layer23.o_proj passed
+  (+0.08 ms, rejected). Default remains parity-safe skip list including GDN layer 1/2 FP16 exceptions.
+- **WD16 / W8A16 mixed MPP** (half × int8) microbench equal/slower than FP16; **vectorized conv+L2**
+  changes L2 sum order and flips drag_slider_f001; **fused 2048-wide FWHT producers** produced
+  nondeterministic threadgroup corruption (~30% runs); all reverted.
+- **MTL timestamp counter sampling** not supported on this device (MTLComputeCommandEncoder
+  sampleCountersInBuffer assertion); xctrace not usable headless; per-kernel profiling used
+  CB-split/differential ablation instead.
+- **30 Hz A/B p95 tail**: GPU time is steady (~80 ms) during slow steps; slow steps are shared-host
+  CPU preemption bursts (prep/heads/encode spike together), not shader/enqueue warmup. 500-step
+  p95−p50 = 0.69 ms; default user-interactive QoS hint reduces tail; cannot be eliminated under
+  external contention.
