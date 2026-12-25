@@ -1074,3 +1074,298 @@ DEFINE_GEMM_I8(gemm_i8_bias, GEMM_FLAG_BIAS)
 DEFINE_GEMM_I8(gemm_i8_bias_pos, GEMM_FLAG_BIAS | GEMM_FLAG_POS)
 DEFINE_GEMM_I8(gemm_i8_gelu_tanh, GEMM_FLAG_BIAS | GEMM_FLAG_GELU_TANH)
 DEFINE_GEMM_I8(gemm_i8_gelu_erf, GEMM_FLAG_BIAS | GEMM_FLAG_GELU_ERF)
+
+// ---------------------------------------------------------------------------
+// Fused block-wise FWHT (B=256) + per-token symmetric INT8 quantization.
+// X: half [rows, K] (K multiple of 256, K <= 4096); Xq: int8 [rows, K];
+// xscale: f32 [rows]. One 128-thread threadgroup (4 warps) per row; each warp
+// owns every 4th 256-element block in registers (8 elements per lane), does a
+// local 8-point butterfly then a 5-stage lane XOR butterfly equivalent to the
+// orthonormal 256-point Walsh-Hadamard transform (scale 1/16 exact), reduces
+// the row absmax and writes int8. Matches the offline converter rotation
+// (scripts/convert_int8_lang.py --fwht-block 256).
+// ---------------------------------------------------------------------------
+struct FwhtQuantParams {
+    int rows;
+    int K;
+};
+
+static inline void fwht8_local(float v[8]) {
+    const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+    const float a4 = v[4], a5 = v[5], a6 = v[6], a7 = v[7];
+    const float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+    const float b4 = a4 + a5, b5 = a4 - a5, b6 = a6 + a7, b7 = a6 - a7;
+    const float c0 = b0 + b2, c2 = b0 - b2, c1 = b1 + b3, c3 = b1 - b3;
+    const float c4 = b4 + b6, c6 = b4 - b6, c5 = b5 + b7, c7 = b5 - b7;
+    v[0] = c0 + c4;
+    v[4] = c0 - c4;
+    v[1] = c1 + c5;
+    v[5] = c1 - c5;
+    v[2] = c2 + c6;
+    v[6] = c2 - c6;
+    v[3] = c3 + c7;
+    v[7] = c3 - c7;
+}
+
+kernel void fwht_quant_256(
+    device const half* X [[buffer(0)]],
+    device int8_t* Xq [[buffer(1)]],
+    device float* xscale [[buffer(2)]],
+    constant FwhtQuantParams& p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]]
+) {
+    if (int(row) >= p.rows) return;
+    const int K = p.K;
+    const int nblocks = K >> 8;
+    threadgroup float sh[4];
+    float v[4][8];
+    float amax = 0.0f;
+    device const half* xr = X + (size_t)row * (size_t)K;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int b = int(warp) + 4 * s;
+        if (b < nblocks) {
+            const size_t base = (size_t)b * 256u + (size_t)lane * 8u;
+            float t[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) t[j] = float(xr[base + (size_t)j]);
+            fwht8_local(t);
+            #pragma unroll
+            for (int stage = 0; stage < 5; ++stage) {
+                const int mask = 1 << stage;
+                const bool hi = (int(lane) & mask) != 0;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float a = t[j];
+                    const float o = simd_shuffle_xor(a, ushort(mask));
+                    t[j] = hi ? (o - a) : (a + o);
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] *= 0.0625f;  // 1/sqrt(256)
+                v[s][j] = t[j];
+                amax = max(amax, fabs(t[j]));
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[s][j] = 0.0f;
+        }
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) sh[warp] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float gmax = max(max(sh[0], sh[1]), max(sh[2], sh[3]));
+    const float scale = gmax * (1.0f / 127.0f);
+    const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+    if (tid == 0u) xscale[row] = scale;
+    device int8_t* qr = Xq + (size_t)row * (size_t)K;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int b = int(warp) + 4 * s;
+        if (b < nblocks) {
+            const size_t base = (size_t)b * 256u + (size_t)lane * 8u;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                qr[base + (size_t)j] =
+                    int8_t(int(clamp(rint(v[s][j] * inv), -127.0f, 127.0f)));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optional diagnostics (DEXTER_DEBUG_BLOCKS=1): per-row activation max/RMS
+// stats and per-block residual stream snapshot copies for the 12 ViT blocks.
+// ---------------------------------------------------------------------------
+struct DebugCopyParams {
+    long n;
+    long dst_offset;
+    long src_offset;
+};
+
+kernel void vision_debug_copy_f16(
+    device const half* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant DebugCopyParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (long(gid) >= p.n) return;
+    dst[p.dst_offset + long(gid)] = src[p.src_offset + long(gid)];
+}
+
+struct VisionDebugStatsParams {
+    int rows;
+    int dim;
+};
+
+kernel void vision_row_stats(
+    device const half* src [[buffer(0)]],
+    device float* stats [[buffer(1)]],
+    constant VisionDebugStatsParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint row [[threadgroup_position_in_grid]]
+) {
+    if (int(row) >= p.rows) return;
+    threadgroup float sh[16];
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    float amax = 0.0f;
+    float ss = 0.0f;
+    device const half* xr = src + (size_t)row * (size_t)p.dim;
+    for (int d = int(tid); d < p.dim; d += 256) {
+        const float x = float(xr[d]);
+        amax = max(amax, fabs(x));
+        ss += x * x;
+    }
+    amax = simd_max(amax);
+    ss = simd_sum(ss);
+    if (lane == 0u) {
+        sh[sg] = amax;
+        sh[8 + sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float m = 0.0f, s = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            m = max(m, sh[i]);
+            s += sh[8 + i];
+        }
+        stats[(size_t)row * 2u + 0u] = m;
+        stats[(size_t)row * 2u + 1u] = sqrt(s / float(p.dim));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused LayerNorm(768) (+ optional residual add) + block FWHT (B=256) +
+// per-row INT8 quant for the rotated W8A8 vision path. 256 threads = one
+// element per 256-block index per thread (K=768 = 3 blocks); FWHT butterflies
+// run in ascending bit order (bits0..7), matching fwht_quant_256, and skip the
+// intermediate fp16 nrm_buf write/read.
+// ---------------------------------------------------------------------------
+static inline void vit_fwht256_3blocks(
+    threadgroup float* shv, threadgroup float* sh, float yv[3], int tid, int lane, int sg,
+    device int8_t* yq, device float* yscale, int row, uint base
+) {
+    #pragma unroll
+    for (int stage = 0; stage < 5; ++stage) {
+        const int mask = 1 << stage;
+        const bool hi = (lane & mask) != 0;
+        #pragma unroll
+        for (int b = 0; b < 3; ++b) {
+            const float a = yv[b];
+            const float o = simd_shuffle_xor(a, ushort(mask));
+            yv[b] = hi ? (o - a) : (a + o);
+        }
+    }
+    #pragma unroll
+    for (int b = 0; b < 3; ++b) shv[tid * 3 + b] = yv[b];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (int stage = 0; stage < 3; ++stage) {
+        const int mask = 32 << stage;
+        const int tidp = tid ^ mask;
+        const bool hi = (tid & mask) != 0;
+        float nv[3];
+        #pragma unroll
+        for (int b = 0; b < 3; ++b) {
+            const float a = shv[tid * 3 + b];
+            const float o = shv[tidp * 3 + b];
+            nv[b] = hi ? (o - a) : (a + o);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int b = 0; b < 3; ++b) shv[tid * 3 + b] = nv[b];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float amax = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 3; ++b) {
+        yv[b] = shv[tid * 3 + b] * 0.0625f;
+        amax = max(amax, fabs(yv[b]));
+    }
+    max_reduce256(sh, uint(tid), uint(lane), uint(sg), amax);
+    const float scale = sh[8] * (1.0f / 127.0f);
+    if (tid == 0) yscale[row] = scale;
+    const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 3; ++b) {
+        yq[base + uint(tid) + uint(256 * b)] = vit_quant_i8(yv[b], inv);
+    }
+}
+
+kernel void layernorm_fwht_q_f16(
+    device const half* x [[buffer(0)]],
+    device const half* w [[buffer(1)]],
+    device const half* b [[buffer(2)]],
+    device int8_t* yq [[buffer(3)]],
+    device float* yscale [[buffer(4)]],
+    constant LnParams& p [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= p.M) return;
+    threadgroup float sh[9];
+    threadgroup float shv[256 * 3];
+    const uint K = 768u;
+    const ulong base = ulong(row) * ulong(K);
+    float v0 = float(x[base + tid]);
+    float v1 = float(x[base + tid + 256u]);
+    float v2 = float(x[base + tid + 512u]);
+    ln_reduce256(sh, tid, lane, sg, v0 + v1 + v2);
+    const float mean = sh[8] * (1.0f / float(K));
+    float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean;
+    ln_reduce256(sh, tid, lane, sg, d0 * d0 + d1 * d1 + d2 * d2);
+    const float var = sh[8] * (1.0f / float(K));
+    const float invr = rsqrt(var + p.eps);
+    const half n0 = half(d0 * invr), n1 = half(d1 * invr), n2 = half(d2 * invr);
+    const half h0 = half(float(n0) * float(w[tid]) + float(b[tid]));
+    const half h1 = half(float(n1) * float(w[tid + 256u]) + float(b[tid + 256u]));
+    const half h2 = half(float(n2) * float(w[tid + 512u]) + float(b[tid + 512u]));
+    float yv[3] = {float(h0), float(h1), float(h2)};
+    vit_fwht256_3blocks(shv, sh, yv, int(tid), int(lane), int(sg), yq, yscale, int(row), uint(base));
+}
+
+kernel void layernorm_res_fwht_q_f16(
+    device half* x [[buffer(0)]],
+    device const half* r [[buffer(1)]],
+    device const half* w [[buffer(2)]],
+    device const half* b [[buffer(3)]],
+    device int8_t* yq [[buffer(4)]],
+    device float* yscale [[buffer(5)]],
+    constant LnParams& p [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= p.M) return;
+    threadgroup float sh[9];
+    threadgroup float shv[256 * 3];
+    const uint K = 768u;
+    const ulong base = ulong(row) * ulong(K);
+    const half s0 = half(float(x[base + tid]) + float(r[base + tid]));
+    const half s1 = half(float(x[base + tid + 256u]) + float(r[base + tid + 256u]));
+    const half s2 = half(float(x[base + tid + 512u]) + float(r[base + tid + 512u]));
+    x[base + tid] = s0;
+    x[base + tid + 256u] = s1;
+    x[base + tid + 512u] = s2;
+    float v0 = float(s0), v1 = float(s1), v2 = float(s2);
+    ln_reduce256(sh, tid, lane, sg, v0 + v1 + v2);
+    const float mean = sh[8] * (1.0f / float(K));
+    float d0 = v0 - mean, d1 = v1 - mean, d2 = v2 - mean;
+    ln_reduce256(sh, tid, lane, sg, d0 * d0 + d1 * d1 + d2 * d2);
+    const float var = sh[8] * (1.0f / float(K));
+    const float invr = rsqrt(var + p.eps);
+    const half n0 = half(d0 * invr), n1 = half(d1 * invr), n2 = half(d2 * invr);
+    const half h0 = half(float(n0) * float(w[tid]) + float(b[tid]));
+    const half h1 = half(float(n1) * float(w[tid + 256u]) + float(b[tid + 256u]));
+    const half h2 = half(float(n2) * float(w[tid + 512u]) + float(b[tid + 512u]));
+    float yv[3] = {float(h0), float(h1), float(h2)};
+    vit_fwht256_3blocks(shv, sh, yv, int(tid), int(lane), int(sg), yq, yscale, int(row), uint(base));
+}

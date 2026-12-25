@@ -66,7 +66,9 @@ kernel void gemm_f16_bm64(
     device half* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]],
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
-    gemm_f16_impl<64, 64, 128>(A, B, C, p, tgid);
+    // Tuned on M5 Pro: BM64/BN128/BK256 beats BM128/BN64/BK128 by ~8-10%
+    // on all language-linear shapes (N in {512..6144}, K in {1024,2048,3584}).
+    gemm_f16_impl<64, 128, 256>(A, B, C, p, tgid);
 }
 
 kernel void gemm_f16_bm128(
@@ -74,7 +76,7 @@ kernel void gemm_f16_bm128(
     device half* C [[buffer(2)]], constant GemmParams& p [[buffer(3)]],
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
-    gemm_f16_impl<128, 64, 128>(A, B, C, p, tgid);
+    gemm_f16_impl<128, 128, 256>(A, B, C, p, tgid);
 }
 
 // ---------------------------------------------------------------------------
@@ -1412,5 +1414,380 @@ kernel void swiglu_f16_q(
         const int j = int(tid) + 256 * i;
         out_q[base + (size_t)j] =
             int8_t(int(clamp(rint(vals[i] * inv), -127.0f, 127.0f)));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optional diagnostic kernels (DEXTER_DEBUG_LAYERS=1): per-row activation
+// outlier stats (max/RMS) and per-layer residual snapshot copies. Not used on
+// the default path (no dispatch encoded unless debugging).
+// ---------------------------------------------------------------------------
+struct DebugCopyParams {
+    long n;
+    long dst_offset;
+    long src_offset;
+};
+
+kernel void debug_copy_f16(
+    device const half* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant DebugCopyParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (long(gid) >= p.n) return;
+    dst[p.dst_offset + long(gid)] = src[p.src_offset + long(gid)];
+}
+
+struct DebugStatsParams {
+    int rows;
+    int dim;
+};
+
+kernel void debug_row_stats(
+    device const half* src [[buffer(0)]],
+    device float* stats [[buffer(1)]],
+    constant DebugStatsParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint row [[threadgroup_position_in_grid]]
+) {
+    if (int(row) >= p.rows) return;
+    threadgroup float sh[8];
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    float amax = 0.0f;
+    float ss = 0.0f;
+    device const half* xr = src + (size_t)row * (size_t)p.dim;
+    for (int d = int(tid); d < p.dim; d += 128) {
+        const float x = float(xr[d]);
+        amax = max(amax, fabs(x));
+        ss += x * x;
+    }
+    amax = simd_max(amax);
+    ss = simd_sum(ss);
+    if (lane == 0u) {
+        sh[sg] = amax;
+        sh[4 + sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float m = 0.0f, s = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            m = max(m, sh[i]);
+            s += sh[4 + i];
+        }
+        stats[(size_t)row * 2u + 0u] = m;
+        stats[(size_t)row * 2u + 1u] = sqrt(s / float(p.dim));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused block-wise FWHT (B=256) + per-token symmetric INT8 quantization.
+// X: half [rows, K] (K multiple of 256, K <= 4096); Xq: int8 [rows, K];
+// xscale: f32 [rows]. One 128-thread threadgroup (4 warps) per row; each warp
+// owns every 4th 256-element block in registers (8 elements per lane), does a
+// local 8-point butterfly then a 5-stage lane XOR butterfly equivalent to the
+// orthonormal 256-point Walsh-Hadamard transform (scale 1/16 exact), reduces
+// the row absmax and writes int8. Matches the offline converter rotation
+// (scripts/convert_int8_lang.py --fwht-block 256).
+// ---------------------------------------------------------------------------
+struct FwhtQuantParams {
+    int rows;
+    int K;
+};
+
+static inline void fwht8_local(float v[8]) {
+    const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+    const float a4 = v[4], a5 = v[5], a6 = v[6], a7 = v[7];
+    const float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+    const float b4 = a4 + a5, b5 = a4 - a5, b6 = a6 + a7, b7 = a6 - a7;
+    const float c0 = b0 + b2, c2 = b0 - b2, c1 = b1 + b3, c3 = b1 - b3;
+    const float c4 = b4 + b6, c6 = b4 - b6, c5 = b5 + b7, c7 = b5 - b7;
+    v[0] = c0 + c4;
+    v[4] = c0 - c4;
+    v[1] = c1 + c5;
+    v[5] = c1 - c5;
+    v[2] = c2 + c6;
+    v[6] = c2 - c6;
+    v[3] = c3 + c7;
+    v[7] = c3 - c7;
+}
+
+kernel void fwht_quant_256(
+    device const half* X [[buffer(0)]],
+    device int8_t* Xq [[buffer(1)]],
+    device float* xscale [[buffer(2)]],
+    constant FwhtQuantParams& p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]]
+) {
+    if (int(row) >= p.rows) return;
+    const int K = p.K;
+    const int nblocks = K >> 8;
+    threadgroup float sh[4];
+    float v[4][8];
+    float amax = 0.0f;
+    device const half* xr = X + (size_t)row * (size_t)K;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int b = int(warp) + 4 * s;
+        if (b < nblocks) {
+            const size_t base = (size_t)b * 256u + (size_t)lane * 8u;
+            float t[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) t[j] = float(xr[base + (size_t)j]);
+            fwht8_local(t);
+            #pragma unroll
+            for (int stage = 0; stage < 5; ++stage) {
+                const int mask = 1 << stage;
+                const bool hi = (int(lane) & mask) != 0;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float a = t[j];
+                    const float o = simd_shuffle_xor(a, ushort(mask));
+                    t[j] = hi ? (o - a) : (a + o);
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] *= 0.0625f;  // 1/sqrt(256)
+                v[s][j] = t[j];
+                amax = max(amax, fabs(t[j]));
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) v[s][j] = 0.0f;
+        }
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) sh[warp] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float gmax = max(max(sh[0], sh[1]), max(sh[2], sh[3]));
+    const float scale = gmax * (1.0f / 127.0f);
+    const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+    if (tid == 0u) xscale[row] = scale;
+    device int8_t* qr = Xq + (size_t)row * (size_t)K;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int b = int(warp) + 4 * s;
+        if (b < nblocks) {
+            const size_t base = (size_t)b * 256u + (size_t)lane * 8u;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                qr[base + (size_t)j] =
+                    int8_t(int(clamp(rint(v[s][j] * inv), -127.0f, 127.0f)));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused producers for the FWHT-rotated W8A8 path (B=256):
+//  - rmsnorm_centred_add_fwht_q_1024: residual add + centred RMSNorm + block
+//    FWHT + per-token int8 quant. Same 128-thread/row layout and RMS reduction
+//    as rmsnorm_centred_f16_add_q; FWHT butterflies are applied in ascending
+//    bit order (bits 0..7), matching fwht_quant_256 bit-for-bit while skipping
+//    the intermediate fp16 normalize + FWHT read/quant round-trips.
+//  - swiglu_fwht_q_3584: SwiGLU + block FWHT + per-token int8 quant (256
+//    threads = one 256-element block index per thread, 14 blocks of D=3584).
+// ---------------------------------------------------------------------------
+kernel void rmsnorm_centred_add_fwht_q_1024(
+    device half* in [[buffer(0)]],
+    device const half* resid [[buffer(1)]],
+    device const float* w [[buffer(2)]],
+    device int8_t* out_q [[buffer(3)]],
+    device float* x_scale [[buffer(4)]],
+    constant NormParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint row [[threadgroup_position_in_grid]]
+) {
+    if (row >= uint(p.rows) || p.dim != 1024) return;
+    threadgroup float sh[8];
+    threadgroup float shv[128 * 8];
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    device half* xrow = in + (size_t)row * 1024u;
+    device const half* rrow = resid + (size_t)row * 1024u;
+    float xv[8];
+    float ss = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = int(tid) + 128 * i;
+        const half xn = half(float(xrow[d]) + float(rrow[d]));
+        xrow[d] = xn;
+        xv[i] = float(xn);
+        ss += xv[i] * xv[i];
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) sh[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float s = 0.0f;
+        for (int i = 0; i < 4; ++i) s += sh[i];
+        sh[0] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float r = rsqrt(sh[0] / 1024.0f + p.eps);
+    float yv[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = int(tid) + 128 * i;
+        const half yh = half(xv[i] * r * (1.0f + w[d]));
+        yv[i] = float(yh);
+    }
+    // Element index within each 256-block = tid + 128*s (bits 0..6 = tid,
+    // bit7 = s where i = 2*block + s). Ascending FWHT stages bits0..7.
+    #pragma unroll
+    for (int stage = 0; stage < 5; ++stage) {
+        const int mask = 1 << stage;
+        const bool hi = (int(lane) & mask) != 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float a = yv[i];
+            const float o = simd_shuffle_xor(a, ushort(mask));
+            yv[i] = hi ? (o - a) : (a + o);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) shv[int(tid) * 8 + i] = yv[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (int stage = 0; stage < 2; ++stage) {
+        const int mask = 32 << stage;
+        const int tidp = int(tid) ^ mask;
+        const bool hi = (int(tid) & mask) != 0;
+        float nv[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float a = yv[i];
+            const float o = shv[tidp * 8 + i];
+            nv[i] = hi ? (o - a) : (a + o);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) shv[int(tid) * 8 + i] = nv[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) yv[i] = nv[i];
+    }
+    // bit7 stage (pairs s=0/1 within each 256-block)
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const float a = yv[2 * b];
+        const float c = yv[2 * b + 1];
+        yv[2 * b] = a + c;
+        yv[2 * b + 1] = a - c;
+    }
+    float amax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        yv[i] *= 0.0625f;
+        amax = max(amax, fabs(yv[i]));
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) sh[4 + sg] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float m = 0.0f;
+        for (int i = 0; i < 4; ++i) m = max(m, sh[4 + i]);
+        sh[4] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = sh[4] * (1.0f / 127.0f);
+    const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+    if (tid == 0u) x_scale[row] = scale;
+    device int8_t* qrow = out_q + (size_t)row * 1024u;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = int(tid) + 128 * i;
+        qrow[d] = int8_t(int(clamp(rint(yv[i] * inv), -127.0f, 127.0f)));
+    }
+}
+
+struct SwiGLUFwhtParams {
+    int T;
+};
+
+kernel void swiglu_fwht_q_3584(
+    device const half* gate [[buffer(0)]],
+    device const half* up [[buffer(1)]],
+    device int8_t* out_q [[buffer(2)]],
+    device float* x_scale [[buffer(3)]],
+    constant SwiGLUFwhtParams& p [[buffer(4)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (int(t) >= p.T) return;
+    threadgroup float shv[256 * 14];
+    threadgroup float shm[8];
+    const size_t base = (size_t)t * 3584u;
+    float yv[14];
+    #pragma unroll
+    for (int b = 0; b < 14; ++b) {
+        const int j = int(tid) + 256 * b;
+        const float g = float(gate[base + (size_t)j]);
+        const float u = float(up[base + (size_t)j]);
+        const half s = half(g / (1.0f + fast::exp(-g)));
+        const half yh = half(float(s) * u);
+        yv[b] = float(yh);
+    }
+    // Element index within each 256-block = tid (bits0..4 lane, bits5..7 warp).
+    #pragma unroll
+    for (int stage = 0; stage < 5; ++stage) {
+        const int mask = 1 << stage;
+        const bool hi = (int(lane) & mask) != 0;
+        #pragma unroll
+        for (int b = 0; b < 14; ++b) {
+            const float a = yv[b];
+            const float o = simd_shuffle_xor(a, ushort(mask));
+            yv[b] = hi ? (o - a) : (a + o);
+        }
+    }
+    #pragma unroll
+    for (int b = 0; b < 14; ++b) shv[int(tid) * 14 + b] = yv[b];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (int stage = 0; stage < 3; ++stage) {
+        const int mask = 32 << stage;
+        const int tidp = int(tid) ^ mask;
+        const bool hi = (int(tid) & mask) != 0;
+        float nv[14];
+        #pragma unroll
+        for (int b = 0; b < 14; ++b) {
+            const float a = shv[int(tid) * 14 + b];
+            const float o = shv[tidp * 14 + b];
+            nv[b] = hi ? (o - a) : (a + o);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (int b = 0; b < 14; ++b) shv[int(tid) * 14 + b] = nv[b];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float amax = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < 14; ++b) {
+        yv[b] = shv[int(tid) * 14 + b] * 0.0625f;
+        amax = max(amax, fabs(yv[b]));
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) shm[sg] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float m = 0.0f;
+        for (int i = 0; i < 8; ++i) m = max(m, shm[i]);
+        shm[0] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = shm[0] * (1.0f / 127.0f);
+    const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+    if (tid == 0u) x_scale[t] = scale;
+    #pragma unroll
+    for (int b = 0; b < 14; ++b) {
+        const int j = int(tid) + 256 * b;
+        out_q[base + (size_t)j] =
+            int8_t(int(clamp(rint(yv[b] * inv), -127.0f, 127.0f)));
     }
 }

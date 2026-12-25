@@ -89,6 +89,14 @@ struct OwnWeights {
            static_cast<off_t>(start - base));
   }
   bool load(const std::string& path, std::string* err);
+  void close() {
+    if (map) {
+      munmap(map, size);
+      map = nullptr;
+    }
+    size = 0;
+    tensors.clear();
+  }
   const WTensor* find(const std::string& name) const {
     auto it = tensors.find(name);
     return it == tensors.end() ? nullptr : &it->second;
@@ -204,6 +212,7 @@ struct I8Tensor {
 struct OwnI8Weights {
   void* map = nullptr;
   size_t size = 0;
+  int rotation_b = 0;  // 0=unrotated, 128/256=block FWHT applied offline
   std::unordered_map<std::string, I8Tensor> tensors;
   ~OwnI8Weights() { reset(); }
   void reset() {
@@ -260,11 +269,18 @@ bool OwnI8Weights::load(const std::string& path, std::string* err) {
     return true;
   };
   uint32_t version = 0, n = 0, quant_mode = 0, reserved = 0;
-  if (!rd32(version) || !rd32(n) || !rd32(quant_mode) || !rd32(reserved) || version != 1 ||
-      quant_mode != 1) {
+  if (!rd32(version) || !rd32(n) || !rd32(quant_mode) || !rd32(reserved) || version != 1) {
     if (err) *err = "bad int8 sidecar header";
     return false;
   }
+  int rot = 0;
+  if (quant_mode == 1) rot = 0;
+  else if (quant_mode == 3) rot = 256;
+  else {
+    if (err) *err = "unsupported int8 sidecar quant_mode";
+    return false;
+  }
+  rotation_b = rot;
   tensors.reserve(n);
   for (uint32_t i = 0; i < n; ++i) {
     uint32_t name_len = 0;
@@ -472,7 +488,16 @@ struct Scratch {
   id<MTLBuffer> h_norm_q = nil, gated_q = nil, swiglu_q = nil;
   id<MTLBuffer> x_scale_norm = nil, x_scale_gated = nil, x_scale_swiglu = nil;
   id<MTLBuffer> qk_scale = nil;
+  // Optional diagnostics (DEXTER_DEBUG_LAYERS=1).
+  id<MTLBuffer> dbg_x = nil, dbg_stats = nil, dbg_act = nil;
 };
+
+// Layout of the optional per-layer diagnostics: 4 activation slots per layer
+// (pre-attn norm, gated attn output, post-attn norm, swiglu output) plus one
+// residual-stream snapshot per layer.
+constexpr int kDbgSlots = 4;
+constexpr const char* kDbgSlotNames[kDbgSlots] = {"pre_norm", "gated", "post_norm", "swiglu"};
+constexpr int kDbgSlotDims[kDbgSlots] = {1024, 2048, 1024, 3584};
 
 struct HeadWeights {
   const float* head_tokens = nullptr;  // [4,1024] f32 (for heads API)
@@ -488,12 +513,17 @@ struct HeadWeights {
   const float* step_b = nullptr;       // [7]
   std::vector<std::vector<float>> head_storage;  // heap copies (mmap dropped after init)
   std::vector<uint16_t> head_tokens_f16;  // [4,1024] fp16 copy for backbone gather
+  // Owned fp32 copies so the weights.bin mmap can be unmapped after init
+  // (drops ~1 GB of resident file-backed weight pages from RSS).
+  std::vector<float> own_head_tokens, own_query_w, own_query_b, own_key_w, own_key_b;
+  std::vector<float> own_prompt_w, own_prompt_b, own_status_w, own_status_b, own_step_w, own_step_b;
 };
 
 struct Impl {
   OwnWeights weights;
   OwnI8Weights i8w;
   bool int8_enabled = false;
+  int int8_rotation_b = 0;
   SkipSpec skip;
   id<MTLDevice> dev = nil;
   id<MTLCommandQueue> queue = nil;
@@ -525,6 +555,25 @@ struct Impl {
   id<MTLComputePipelineState> pso_gate_mul = nil;
   id<MTLComputePipelineState> pso_add = nil;
   id<MTLComputePipelineState> pso_swiglu = nil;
+  id<MTLComputePipelineState> pso_dbg_copy = nil;
+  id<MTLComputePipelineState> pso_dbg_stats = nil;
+  id<MTLComputePipelineState> pso_fwht_q = nil;
+  id<MTLComputePipelineState> pso_rmsnorm_add_fwht_q = nil;
+  id<MTLComputePipelineState> pso_swiglu_fwht_q = nil;
+
+  // Diagnostics (env DEXTER_DEBUG_LAYERS=1): dumps residual per layer and
+  // prints activation outlier stats; no effect on the default path.
+  bool debug_layers = false;
+  std::string debug_x_path;
+  std::string debug_act_path;
+  int debug_act_layer = -1;
+  std::string debug_act_dump_path;
+
+  struct CachedBuf {
+    id<MTLBuffer> b = nil;
+    size_t cap = 0;
+  };
+  CachedBuf in_token_ids, in_segment, in_index, in_proj_state, in_frame, in_fovea, in_cos, in_sin;
 
   LayerWeights layers[kLayers];
   HeadWeights heads;
@@ -538,7 +587,8 @@ struct Impl {
   bool init(const std::string& weights_path, std::string* err);
   bool ensure_scratch(int cap, std::string* err);
   id<MTLComputePipelineState> make_pso(const char* name, std::string* err);
-  bool run_backbone_impl(const TextInputs& in, std::vector<float>& hidden, std::string* err);
+  bool run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, StepResult* res_out,
+                         std::string* err);
   bool run_embed_impl(const TextInputs& in, std::vector<float>& embeds, std::string* err);
   bool run_heads_impl(const TextInputs& in, const float* hidden, StepResult& res, std::string* err);
 
@@ -632,23 +682,49 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
   if (!(pso_gate_mul = make_pso("attn_gate_mul", err))) return false;
   if (!(pso_add = make_pso("add_f16", err))) return false;
   if (!(pso_swiglu = make_pso("swiglu_f16", err))) return false;
+  if (!(pso_dbg_copy = make_pso("debug_copy_f16", err))) return false;
+  if (!(pso_dbg_stats = make_pso("debug_row_stats", err))) return false;
+  if (!(pso_fwht_q = make_pso("fwht_quant_256", err))) return false;
+  if (!(pso_rmsnorm_add_fwht_q = make_pso("rmsnorm_centred_add_fwht_q_1024", err))) return false;
+  if (!(pso_swiglu_fwht_q = make_pso("swiglu_fwht_q_3584", err))) return false;
+  {
+    const char* d = std::getenv("DEXTER_DEBUG_LAYERS");
+    if (d && *d) {
+      std::string v(d);
+      std::transform(v.begin(), v.end(), v.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      debug_layers = !(v.empty() || v == "0" || v == "false" || v == "off" || v == "no");
+    }
+    if (const char* p = std::getenv("DEXTER_DEBUG_LAYERS_OUT")) debug_x_path = p;
+    if (const char* p = std::getenv("DEXTER_DEBUG_ACT_OUT")) debug_act_path = p;
+    if (const char* p = std::getenv("DEXTER_DEBUG_ACT_LAYER")) debug_act_layer = std::atoi(p);
+    if (const char* p = std::getenv("DEXTER_DEBUG_ACT_DUMP")) debug_act_dump_path = p;
+  }
 
-  // W8A8 INT8 sidecar configuration:
-  //   DEXTER_LANG_INT8=0|1  (default: 1 if sidecar exists, else 0)
+  // W8A8/HYBRID INT8 sidecar configuration:
+  //   DEXTER_FP16=1         force the FP16 path (overrides everything below)
+  //   DEXTER_LANG_INT8=0|1  explicit override; default is auto-enable when a
+  //                         rotated (quant_mode 3, FWHT B=256) sidecar is present
   //   DEXTER_LANG_INT8_PATH (default: <weights_bin_dir>/weights_i8_lang.bin)
-  //   DEXTER_LANG_INT8_SKIP (alias DEXTER_LANG_INT8_KEEP_FP16): comma list to
-  //     keep FP16, tokens: all|<op>|layerN|layerN.<op>|gdn|attn|mlp
-  // Strict parity gate: W8A8 language INT8 is opt-in only (default FP16).
-  // Combined W8A8 passes 19/19 fixtures but flips near-tie soft-argmax
-  // candidates on the recorded WS trace; see .research/DEAD_ENDS.md.
-  bool want_int8 = false;
-  const char* e_int8 = std::getenv("DEXTER_LANG_INT8");
-  if (e_int8) {
-    std::string v(e_int8);
+  //   DEXTER_LANG_INT8_SKIP (alias DEXTER_LANG_INT8_KEEP_FP16): comma list of
+  //                         FP16 keep-list tokens (all|<op>|layerN|layerN.<op>|
+  //                         gdn|attn|mlp). Default for the FWHT parity scheme:
+  //                         "gdn,k_proj,v_proj,o_proj" (INT8 = 24 MLP pairs +
+  //                         FullAttn q_proj; GDN, k/v/o and everything else
+  //                         FP16); legacy unrotated sidecars default to
+  //                         "layer0.in_proj_z".
+  auto env_truthy = [](const char* s) {
+    if (!s) return false;
+    std::string v(s);
     std::transform(v.begin(), v.end(), v.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    want_int8 = !(v.empty() || v == "0" || v == "false" || v == "off" || v == "no");
-  }
+    return !(v.empty() || v == "0" || v == "false" || v == "off" || v == "no");
+  };
+  const bool force_fp16 = env_truthy(std::getenv("DEXTER_FP16"));
+  const char* e_int8 = std::getenv("DEXTER_LANG_INT8");
+  const bool explicit_int8 = (e_int8 && *e_int8);
+  bool want_int8 = explicit_int8 ? env_truthy(e_int8) : true;
+  if (force_fp16) want_int8 = false;
   std::string sidecar_path;
   if (const char* p = std::getenv("DEXTER_LANG_INT8_PATH")) sidecar_path = p;
   if (sidecar_path.empty()) {
@@ -657,27 +733,38 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
     sidecar_path = dir + "/weights_i8_lang.bin";
   }
   int8_enabled = false;
+  int8_rotation_b = 0;
   if (want_int8) {
     struct stat sst {};
     const bool exists = (::stat(sidecar_path.c_str(), &sst) == 0 && S_ISREG(sst.st_mode));
     if (exists) {
       std::string ierr;
       if (i8w.load(sidecar_path, &ierr)) {
-        int8_enabled = true;
+        if (!explicit_int8 && i8w.rotation_b == 0) {
+          // Auto-enable only the FWHT parity-clean sidecar; legacy unrotated
+          // sidecars stay opt-in (DEXTER_LANG_INT8=1).
+          i8w.reset();
+        } else {
+          int8_enabled = true;
+          int8_rotation_b = i8w.rotation_b;
+        }
       } else {
         std::fprintf(stderr, "[text] int8 sidecar load failed (%s): %s; using FP16\n",
                      sidecar_path.c_str(), ierr.c_str());
       }
-    } else if (e_int8 && std::string(e_int8) == "1") {
+    } else if (explicit_int8 && want_int8) {
       std::fprintf(stderr, "[text] DEXTER_LANG_INT8=1 but sidecar missing at %s; using FP16\n",
                    sidecar_path.c_str());
     }
   }
   const char* e_skip = std::getenv("DEXTER_LANG_INT8_SKIP");
   if (!e_skip || !*e_skip) e_skip = std::getenv("DEXTER_LANG_INT8_KEEP_FP16");
-  // Parity-verified default: keep layer 0 in_proj_z in FP16; override with
-  // DEXTER_LANG_INT8_SKIP (or "none" for all-int8).
-  if (!e_skip || !*e_skip) e_skip = "layer0.in_proj_z";
+  // FWHT parity scheme: hybrid default keeps GDN + FullAttn k/v/o linears
+  // FP16 and runs the 24 MLP pairs (gate/up/down) + FullAttn q_proj in rotated
+  // INT8. Legacy unrotated sidecars keep the old parity-verified default
+  // (layer0.in_proj_z FP16).
+  if (!e_skip || !*e_skip)
+    e_skip = (int8_rotation_b > 0) ? "gdn,k_proj,v_proj,o_proj" : "layer0.in_proj_z";
   skip = SkipSpec::parse(e_skip);
 
   // Backbone top-level tensors.
@@ -727,6 +814,21 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
     if (!(heads.status_b = getf("model.task_status_head.projection.bias"))) return false;
     if (!(heads.step_w = getf("model.step_expert.projection.weight"))) return false;
     if (!(heads.step_b = getf("model.step_expert.projection.bias"))) return false;
+    auto stash = [](const float*& p, size_t n, std::vector<float>& dst) {
+      dst.assign(p, p + n);
+      p = dst.data();
+    };
+    stash(heads.head_tokens, 4 * 1024, heads.own_head_tokens);
+    stash(heads.query_w, 256 * 2048, heads.own_query_w);
+    stash(heads.query_b, 256, heads.own_query_b);
+    stash(heads.key_w, 256 * 1026, heads.own_key_w);
+    stash(heads.key_b, 256, heads.own_key_b);
+    stash(heads.prompt_w, 256 * 1024, heads.own_prompt_w);
+    stash(heads.prompt_b, 256, heads.own_prompt_b);
+    stash(heads.status_w, 3 * 2048, heads.own_status_w);
+    stash(heads.status_b, 3, heads.own_status_b);
+    stash(heads.step_w, 7 * 2048, heads.own_step_w);
+    stash(heads.step_b, 7, heads.own_step_b);
     heads.head_tokens_f16.resize(4 * 1024);
     for (int i = 0; i < 4 * 1024; ++i) heads.head_tokens_f16[i] = f32_to_f16_bits(heads.head_tokens[i]);
     head_tokens_f16_buf = make_buffer(dev, heads.head_tokens_f16.data(), heads.head_tokens_f16.size() * 2);
@@ -824,6 +926,11 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
   // linger in RSS (Phase 2.5 RSS fix).
   weights.unload();
   i8w.reset();
+  // Every backbone weight is now in a Metal buffer and the fp32 heads have
+  // been copied to owned vectors, so drop the weights.bin mapping entirely;
+  // this releases its resident file-backed pages (embed_tokens + FP16 keep
+  // list ~1 GB in the hybrid path) from RSS.
+  weights.close();
   return true;
 }
 
@@ -870,6 +977,20 @@ bool Impl::ensure_scratch(int cap, std::string* err) {
   chk(s.x_scale_gated = mk(C * 4, "x_scale_gated"));
   chk(s.x_scale_swiglu = mk(C * 4, "x_scale_swiglu"));
   chk(s.qk_scale = mk(C * 16 * 2 * 4, "qk_scale"));
+  if (debug_layers) {
+    auto mkd = [&](size_t bytes, const char* name) -> id<MTLBuffer> {
+      id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+      if (!b && err) *err = std::string("debug scratch allocation failed: ") + name;
+      return b;
+    };
+    chk(s.dbg_x = mkd(C * kLayers * kHidden * 2, "dbg_x"));
+    chk(s.dbg_stats = mkd(C * kLayers * kDbgSlots * 2 * 4, "dbg_stats"));
+    if (debug_act_layer >= 0 && debug_act_layer < kLayers) {
+      size_t elems = 0;
+      for (int sl = 0; sl < kDbgSlots; ++sl) elems += static_cast<size_t>(kDbgSlotDims[sl]);
+      chk(s.dbg_act = mkd(C * elems * 2, "dbg_act"));
+    }
+  }
   if (!ok) {
     if (err) *err = "failed to allocate Metal scratch buffers";
     return false;
@@ -883,15 +1004,14 @@ void Impl::enc_gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A, id<MTLBuf
   struct GemmParams {
     int M, N, K;
   } gp{M, N, K};
-  const bool bm128 = use_bm128 && M >= 192;
-  id<MTLComputePipelineState> pso = bm128 ? pso_gemm128 : pso_gemm64;
-  const int BM = bm128 ? 128 : 64;
-  [enc setComputePipelineState:pso];
+  (void)use_bm128;
+  const int BM = 64, BN = 128;
+  [enc setComputePipelineState:pso_gemm64];
   [enc setBuffer:A offset:0 atIndex:0];
   [enc setBuffer:B offset:0 atIndex:1];
   [enc setBuffer:C offset:0 atIndex:2];
   [enc setBytes:&gp length:sizeof(gp) atIndex:3];
-  [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + BM - 1) / BM, 1)
+  [enc dispatchThreadgroups:MTLSizeMake((N + BN - 1) / BN, (M + BM - 1) / BM, 1)
       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
@@ -972,6 +1092,18 @@ struct RunInputs {
   id<MTLBuffer> cos_tab = nil, sin_tab = nil;
 };
 
+static id<MTLBuffer> cached_upload(id<MTLDevice> dev, Impl::CachedBuf& cb, const void* data,
+                                   size_t bytes) {
+  if (bytes < 16) bytes = 16;
+  if (!cb.b || cb.cap < bytes) {
+    cb.b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    cb.cap = bytes;
+  }
+  if (!cb.b) return nil;
+  if (data && bytes > 0) std::memcpy(cb.b.contents, data, bytes);
+  return cb.b;
+}
+
 bool prepare_inputs(Impl* I, const TextInputs& in, RunInputs& r, std::string* err) {
   const int T = in.seq_len;
   if (T <= 0 || !in.segment || !in.index || !in.positions || !in.projection_state ||
@@ -994,19 +1126,25 @@ bool prepare_inputs(Impl* I, const TextInputs& in, RunInputs& r, std::string* er
       if (err) *err = "token_ids is null but TEXT tokens exist";
       return false;
     }
-    r.token_ids = make_buffer(I->dev, in.token_ids, static_cast<size_t>(text_count) * sizeof(int32_t));
+    r.token_ids = cached_upload(I->dev, I->in_token_ids, in.token_ids,
+                                static_cast<size_t>(text_count) * sizeof(int32_t));
   } else {
     int dummy = 0;
-    r.token_ids = make_buffer(I->dev, &dummy, sizeof(int32_t));
+    r.token_ids = cached_upload(I->dev, I->in_token_ids, &dummy, sizeof(int32_t));
   }
-  r.segment = make_buffer(I->dev, in.segment, static_cast<size_t>(T) * sizeof(int32_t));
-  r.index = make_buffer(I->dev, in.index, static_cast<size_t>(T) * sizeof(int32_t));
-  r.projection_state = make_buffer(I->dev, in.projection_state, static_cast<size_t>(kStateRows * 5) * sizeof(float));
+  r.segment = cached_upload(I->dev, I->in_segment, in.segment,
+                            static_cast<size_t>(T) * sizeof(int32_t));
+  r.index = cached_upload(I->dev, I->in_index, in.index,
+                          static_cast<size_t>(T) * sizeof(int32_t));
+  r.projection_state = cached_upload(I->dev, I->in_proj_state, in.projection_state,
+                                     static_cast<size_t>(kStateRows * 5) * sizeof(float));
 
   const size_t frame_n = static_cast<size_t>(std::max(r.frame_tokens, 1)) * kHidden;
   const size_t fovea_n = static_cast<size_t>(std::max(r.fovea_tokens, 1)) * kHidden;
-  r.frame_tokens_b = make_buffer(I->dev, in.vit_frame_tokens, frame_n * sizeof(float));
-  r.fovea_tokens_b = make_buffer(I->dev, in.vit_fovea_tokens, fovea_n * sizeof(float));
+  r.frame_tokens_b = cached_upload(I->dev, I->in_frame, in.vit_frame_tokens,
+                                   frame_n * sizeof(float));
+  r.fovea_tokens_b = cached_upload(I->dev, I->in_fovea, in.vit_fovea_tokens,
+                                   fovea_n * sizeof(float));
 
   // MRoPE tables (fp16, [T,32]) per spec §2.5.
   std::vector<uint16_t> cos_h(static_cast<size_t>(T) * 32), sin_h(static_cast<size_t>(T) * 32);
@@ -1015,20 +1153,61 @@ bool prepare_inputs(Impl* I, const TextInputs& in, RunInputs& r, std::string* er
     const float exponent = static_cast<float>(2 * i) / static_cast<float>(kRotaryDim);
     inv[i] = 1.0f / std::pow(1e7f, exponent);
   }
+  int max_pos = 0, min_pos = 0;
   for (int t = 0; t < T; ++t) {
     const int32_t* pos = in.positions + static_cast<size_t>(t) * 3;
-    for (int j = 0; j < 32; ++j) {
-      int axis = 0;
-      // MROPE_OFFSETS=(1,2); row1 span [1,33) step 3; row2 span [2,30) step 3.
-      if (j < 33 && (j % 3) == 1) axis = 1;
-      else if (j < 30 && (j % 3) == 2) axis = 2;
-      const float f = static_cast<float>(pos[axis]) * inv[j];
-      cos_h[static_cast<size_t>(t) * 32 + j] = f32_to_f16_bits(std::cos(f));
-      sin_h[static_cast<size_t>(t) * 32 + j] = f32_to_f16_bits(std::sin(f));
+    for (int a = 0; a < 3; ++a) {
+      if (pos[a] > max_pos) max_pos = pos[a];
+      if (pos[a] < min_pos) min_pos = pos[a];
     }
   }
-  r.cos_tab = make_buffer(I->dev, cos_h.data(), cos_h.size() * 2);
-  r.sin_tab = make_buffer(I->dev, sin_h.data(), sin_h.size() * 2);
+  if (min_pos >= 0 && max_pos <= 8192) {
+    // Positions are small integers repeated across tokens; compute sin/cos
+    // once per distinct position value instead of 2*T*32 transcendental calls.
+    const size_t np = static_cast<size_t>(max_pos) + 1;
+    std::vector<uint8_t> used(np, 0);
+    for (int t = 0; t < T; ++t) {
+      const int32_t* pos = in.positions + static_cast<size_t>(t) * 3;
+      used[pos[0]] = 1;
+      used[pos[1]] = 1;
+      used[pos[2]] = 1;
+    }
+    std::vector<uint16_t> cosp(np * 32), sinp(np * 32);
+    for (int p = 0; p <= max_pos; ++p) {
+      if (!used[p]) continue;
+      for (int j = 0; j < 32; ++j) {
+        const float f = static_cast<float>(p) * inv[j];
+        cosp[static_cast<size_t>(p) * 32 + j] = f32_to_f16_bits(std::cos(f));
+        sinp[static_cast<size_t>(p) * 32 + j] = f32_to_f16_bits(std::sin(f));
+      }
+    }
+    for (int t = 0; t < T; ++t) {
+      const int32_t* pos = in.positions + static_cast<size_t>(t) * 3;
+      for (int j = 0; j < 32; ++j) {
+        int axis = 0;
+        if (j < 33 && (j % 3) == 1) axis = 1;
+        else if (j < 30 && (j % 3) == 2) axis = 2;
+        const int p = pos[axis];
+        cos_h[static_cast<size_t>(t) * 32 + j] = cosp[static_cast<size_t>(p) * 32 + j];
+        sin_h[static_cast<size_t>(t) * 32 + j] = sinp[static_cast<size_t>(p) * 32 + j];
+      }
+    }
+  } else {
+    for (int t = 0; t < T; ++t) {
+      const int32_t* pos = in.positions + static_cast<size_t>(t) * 3;
+      for (int j = 0; j < 32; ++j) {
+        int axis = 0;
+        // MROPE_OFFSETS=(1,2); row1 span [1,33) step 3; row2 span [2,30) step 3.
+        if (j < 33 && (j % 3) == 1) axis = 1;
+        else if (j < 30 && (j % 3) == 2) axis = 2;
+        const float f = static_cast<float>(pos[axis]) * inv[j];
+        cos_h[static_cast<size_t>(t) * 32 + j] = f32_to_f16_bits(std::cos(f));
+        sin_h[static_cast<size_t>(t) * 32 + j] = f32_to_f16_bits(std::sin(f));
+      }
+    }
+  }
+  r.cos_tab = cached_upload(I->dev, I->in_cos, cos_h.data(), cos_h.size() * 2);
+  r.sin_tab = cached_upload(I->dev, I->in_sin, sin_h.data(), sin_h.size() * 2);
   return true;
 }
 
@@ -1073,7 +1252,8 @@ bool Impl::run_embed_impl(const TextInputs& in, std::vector<float>& embeds, std:
   return true;
 }
 
-bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>& hidden, std::string* err) {
+bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, StepResult* res_out,
+                             std::string* err) {
   RunInputs r;
   if (!prepare_inputs(this, in, r, err)) return false;
   const int T = r.T;
@@ -1121,6 +1301,51 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>& hidden, s
     [enc setBytes:&np length:sizeof(np) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
   };
+  auto enc_dbg_stats = [&](int layer, int slot, id<MTLBuffer> src, int dim) {
+    if (!debug_layers) return;
+    struct DebugStatsParams { int rows; int dim; } sp{T, dim};
+    const size_t off = (static_cast<size_t>(layer * kDbgSlots + slot) * static_cast<size_t>(T) * 2u) *
+                       sizeof(float);
+    [enc setComputePipelineState:pso_dbg_stats];
+    [enc setBuffer:src offset:0 atIndex:0];
+    [enc setBuffer:s.dbg_stats offset:off atIndex:1];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  };
+  auto enc_dbg_act = [&](int layer, int slot, id<MTLBuffer> src) {
+    if (!debug_layers || debug_act_layer != layer || !s.dbg_act) return;
+    size_t elem_off = 0;
+    for (int sl = 0; sl < slot; ++sl) elem_off += static_cast<size_t>(kDbgSlotDims[sl]);
+    struct DebugCopyParams { long n; long dst_offset; long src_offset; } cp{
+        static_cast<long>(T) * kDbgSlotDims[slot],
+        static_cast<long>(elem_off) * T, 0};
+    [enc setComputePipelineState:pso_dbg_copy];
+    [enc setBuffer:src offset:0 atIndex:0];
+    [enc setBuffer:s.dbg_act offset:0 atIndex:1];
+    [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((cp.n + 255) / 256, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  };
+  auto enc_dbg_copy_x = [&](int layer) {
+    if (!debug_layers) return;
+    struct DebugCopyParams { long n; long dst_offset; long src_offset; } cp{
+        static_cast<long>(T) * kHidden, static_cast<long>(layer) * T * kHidden, 0};
+    [enc setComputePipelineState:pso_dbg_copy];
+    [enc setBuffer:s.x offset:0 atIndex:0];
+    [enc setBuffer:s.dbg_x offset:0 atIndex:1];
+    [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((cp.n + 255) / 256, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  };
+  auto enc_fwht_q = [&](id<MTLBuffer> src, id<MTLBuffer> qdst, id<MTLBuffer> sc, int K) {
+    struct FwhtQuantParams { int rows; int K; } fp{T, K};
+    [enc setComputePipelineState:pso_fwht_q];
+    [enc setBuffer:src offset:0 atIndex:0];
+    [enc setBuffer:qdst offset:0 atIndex:1];
+    [enc setBuffer:sc offset:0 atIndex:2];
+    [enc setBytes:&fp length:sizeof(fp) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  };
   bool layer_need_in_q[kLayers];
   for (int i = 0; i < kLayers; ++i) {
     const LayerWeights& L = layers[i];
@@ -1133,12 +1358,16 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>& hidden, s
       // GatedDeltaNet layer
       const bool need_in_q = L.i8_in_qkv_w.enabled || L.i8_in_z_w.enabled;
       if (need_in_q) {
-        if (int8_enabled && i > 0)
+        if (int8_enabled && i > 0 && !debug_layers)
           enc_rmsnorm_add_q(T, s.mlp_out, L.in_norm, 1);
         else
           enc_rmsnorm_q(s.x, L.in_norm, s.h_norm, s.h_norm_q, s.x_scale_norm, T, 1);
       } else
         enc_rmsnorm(enc, s.x, L.in_norm, s.h_norm, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f, false);
+      enc_dbg_stats(i, 0, s.h_norm, kHidden);
+      enc_dbg_act(i, 0, s.h_norm);
+      if (int8_rotation_b == 256 && need_in_q)
+        enc_fwht_q(s.h_norm, s.h_norm_q, s.x_scale_norm, kHidden);
       enc_gemm_auto(enc, s.h_norm, s.h_norm_q, s.x_scale_norm, L.in_qkv_w, L.i8_in_qkv_w, s.mixed, T,
                     kGdnQkv, kHidden);
       enc_gemm_auto(enc, s.h_norm, s.h_norm_q, s.x_scale_norm, L.in_z_w, L.i8_in_z_w, s.z, T, 2048,
@@ -1220,7 +1449,8 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>& hidden, s
       {
         struct GdnDeltaParams { int T; } gp{T};
         if (L.i8_out_w.enabled) {
-          struct GatedNormParams { int T; int write_out; } gnp{T, 0};
+          struct GatedNormParams { int T; int write_out; } gnp{
+              T, (debug_layers || int8_rotation_b == 256) ? 1 : 0};
           [enc setComputePipelineState:pso_gated_norm_q];
           [enc setBuffer:s.gdn_y offset:0 atIndex:0];
           [enc setBuffer:s.z offset:0 atIndex:1];
@@ -1240,19 +1470,30 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>& hidden, s
           [enc dispatchThreadgroups:MTLSizeMake(T, 16, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
       }
+      enc_dbg_stats(i, 1, s.gated, 2048);
+      enc_dbg_act(i, 1, s.gated);
+      if (int8_rotation_b == 256 && L.i8_out_w.enabled)
+        enc_fwht_q(s.gated, s.gated_q, s.x_scale_gated, 2048);
       enc_gemm_auto(enc, s.gated, s.gated_q, s.x_scale_gated, L.out_w, L.i8_out_w, s.attn_out, T,
                     kHidden, 2048);
     } else {
       // FullAttention layer
       const bool need_in_q = L.i8_q_w.enabled || L.i8_k_w.enabled || L.i8_v_w.enabled;
-      const int wf = (L.i8_q_w.enabled && L.i8_k_w.enabled && L.i8_v_w.enabled) ? 0 : 1;
+      const int wf = (L.i8_q_w.enabled && L.i8_k_w.enabled && L.i8_v_w.enabled && !debug_layers &&
+                      int8_rotation_b == 0)
+                         ? 0
+                         : 1;
       if (need_in_q) {
-        if (int8_enabled && i > 0)
+        if (int8_enabled && i > 0 && !debug_layers)
           enc_rmsnorm_add_q(T, s.mlp_out, L.in_norm, wf);
         else
           enc_rmsnorm_q(s.x, L.in_norm, s.h_norm, s.h_norm_q, s.x_scale_norm, T, wf);
       } else
         enc_rmsnorm(enc, s.x, L.in_norm, s.h_norm, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f, false);
+      enc_dbg_stats(i, 0, s.h_norm, kHidden);
+      enc_dbg_act(i, 0, s.h_norm);
+      if (int8_rotation_b == 256 && need_in_q)
+        enc_fwht_q(s.h_norm, s.h_norm_q, s.x_scale_norm, kHidden);
       enc_gemm_auto(enc, s.h_norm, s.h_norm_q, s.x_scale_norm, L.q_w, L.i8_q_w, s.qg, T, 4096,
                     kHidden);
       enc_gemm_auto(enc, s.h_norm, s.h_norm_q, s.x_scale_norm, L.k_w, L.i8_k_w, s.kproj, T, 512,
@@ -1306,7 +1547,8 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>& hidden, s
       {
         struct GateParams { int T; } gp{T};
         if (L.i8_o_w.enabled) {
-          struct GateMulParams { int T; int write_out; } gmp{T, 0};
+          struct GateMulParams { int T; int write_out; } gmp{
+              T, (debug_layers || int8_rotation_b == 256) ? 1 : 0};
           [enc setComputePipelineState:pso_gate_mul_q];
           [enc setBuffer:s.attn_o offset:0 atIndex:0];
           [enc setBuffer:s.gate_sig offset:0 atIndex:1];
@@ -1324,43 +1566,92 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>& hidden, s
           [enc dispatchThreadgroups:MTLSizeMake(8, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
       }
+      enc_dbg_stats(i, 1, s.gated, 2048);
+      enc_dbg_act(i, 1, s.gated);
+      if (int8_rotation_b == 256 && L.i8_o_w.enabled)
+        enc_fwht_q(s.gated, s.gated_q, s.x_scale_gated, 2048);
       enc_gemm_auto(enc, s.gated, s.gated_q, s.x_scale_gated, L.o_w, L.i8_o_w, s.attn_out, T,
                     kHidden, 2048);
     }
 
     // post attention norm + MLP (residual add fused into the int8 norm)
     const bool need_post_q = L.i8_gate_w.enabled || L.i8_up_w.enabled;
-    if (int8_enabled && need_post_q) {
-      enc_rmsnorm_add_q(T, s.attn_out, L.post_norm,
-                        (L.i8_gate_w.enabled && L.i8_up_w.enabled) ? 0 : 1);
+    const bool fused_post_fwht = int8_rotation_b == 256 && !debug_layers && need_post_q &&
+                                 L.i8_gate_w.enabled && L.i8_up_w.enabled;
+    if (fused_post_fwht) {
+      struct NormParams {
+        int rows, dim, in_stride, out_stride, in_offset, out_offset;
+        float eps;
+        int pad0;
+      } np{T, kHidden, kHidden, kHidden, 0, 0, 1e-6f, 0};
+      [enc setComputePipelineState:pso_rmsnorm_add_fwht_q];
+      [enc setBuffer:s.x offset:0 atIndex:0];
+      [enc setBuffer:s.attn_out offset:0 atIndex:1];
+      [enc setBuffer:L.post_norm offset:0 atIndex:2];
+      [enc setBuffer:s.h_norm_q offset:0 atIndex:3];
+      [enc setBuffer:s.x_scale_norm offset:0 atIndex:4];
+      [enc setBytes:&np length:sizeof(np) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
-      enc_add(enc, s.x, s.attn_out, s.x, T * kHidden);
-      enc_rmsnorm(enc, s.x, L.post_norm, s.h_norm, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f,
-                  false);
+      if (int8_enabled && need_post_q) {
+        enc_rmsnorm_add_q(
+            T, s.attn_out, L.post_norm,
+            (L.i8_gate_w.enabled && L.i8_up_w.enabled && !debug_layers && int8_rotation_b == 0)
+                ? 0
+                : 1);
+      } else {
+        enc_add(enc, s.x, s.attn_out, s.x, T * kHidden);
+        enc_rmsnorm(enc, s.x, L.post_norm, s.h_norm, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f,
+                    false);
+      }
+      enc_dbg_stats(i, 2, s.h_norm, kHidden);
+      enc_dbg_act(i, 2, s.h_norm);
+      if (int8_rotation_b == 256 && need_post_q)
+        enc_fwht_q(s.h_norm, s.h_norm_q, s.x_scale_norm, kHidden);
     }
     enc_gemm_auto(enc, s.h_norm, s.h_norm_q, s.x_scale_norm, L.gate_w, L.i8_gate_w, s.gate_buf, T,
                   kMlp, kHidden);
     enc_gemm_auto(enc, s.h_norm, s.h_norm_q, s.x_scale_norm, L.up_w, L.i8_up_w, s.up_buf, T, kMlp,
                   kHidden);
-    if (L.i8_down_w.enabled) {
-      struct SwiGLUQParams { int T, D, write_out; } sp{T, kMlp, 0};
-      [enc setComputePipelineState:pso_swiglu_q];
+    const bool fused_swiglu_fwht =
+        int8_rotation_b == 256 && !debug_layers && L.i8_down_w.enabled;
+    if (fused_swiglu_fwht) {
+      struct SwiGLUFwhtParams { int T; } fp{T};
+      [enc setComputePipelineState:pso_swiglu_fwht_q];
       [enc setBuffer:s.gate_buf offset:0 atIndex:0];
       [enc setBuffer:s.up_buf offset:0 atIndex:1];
-      [enc setBuffer:s.gate_buf offset:0 atIndex:2];
-      [enc setBuffer:s.swiglu_q offset:0 atIndex:3];
-      [enc setBuffer:s.x_scale_swiglu offset:0 atIndex:4];
-      [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+      [enc setBuffer:s.swiglu_q offset:0 atIndex:2];
+      [enc setBuffer:s.x_scale_swiglu offset:0 atIndex:3];
+      [enc setBytes:&fp length:sizeof(fp) atIndex:4];
       [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else {
-      enc_swiglu(enc, s.gate_buf, s.up_buf, s.gate_buf, T, kMlp);
+      if (L.i8_down_w.enabled) {
+        struct SwiGLUQParams { int T, D, write_out; } sp{
+            T, kMlp, (debug_layers || int8_rotation_b == 256) ? 1 : 0};
+        [enc setComputePipelineState:pso_swiglu_q];
+        [enc setBuffer:s.gate_buf offset:0 atIndex:0];
+        [enc setBuffer:s.up_buf offset:0 atIndex:1];
+        [enc setBuffer:s.gate_buf offset:0 atIndex:2];
+        [enc setBuffer:s.swiglu_q offset:0 atIndex:3];
+        [enc setBuffer:s.x_scale_swiglu offset:0 atIndex:4];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      } else {
+        enc_swiglu(enc, s.gate_buf, s.up_buf, s.gate_buf, T, kMlp);
+      }
+      enc_dbg_stats(i, 3, s.gate_buf, kMlp);
+      enc_dbg_act(i, 3, s.gate_buf);
+      if (int8_rotation_b == 256 && L.i8_down_w.enabled)
+        enc_fwht_q(s.gate_buf, s.swiglu_q, s.x_scale_swiglu, kMlp);
     }
     enc_gemm_auto(enc, s.gate_buf, s.swiglu_q, s.x_scale_swiglu, L.down_w, L.i8_down_w, s.mlp_out,
                   T, kHidden, kMlp);
     // residual: x += mlp_out (deferred into next layer's input norm when int8)
     const bool defer_mlp_add =
-        int8_enabled && (i + 1 < kLayers) && layer_need_in_q[i + 1];
+        int8_enabled && (i + 1 < kLayers) && layer_need_in_q[i + 1] && !debug_layers;
     if (!defer_mlp_add) enc_add(enc, s.x, s.mlp_out, s.x, T * kHidden);
+    enc_dbg_copy_x(i);
   }
 
   enc_rmsnorm(enc, s.x, final_norm_w, s.hidden_f32, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f, true);
@@ -1372,7 +1663,74 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>& hidden, s
     return false;
   }
   const float* out = static_cast<const float*>(s.hidden_f32.contents);
-  hidden.assign(out, out + static_cast<size_t>(T) * kHidden);
+  if (hidden) hidden->assign(out, out + static_cast<size_t>(T) * kHidden);
+  if (res_out && !run_heads_impl(in, out, *res_out, err)) return false;
+
+  if (debug_layers) {
+    const std::string xpath =
+        debug_x_path.empty() ? std::string("/tmp/dexter_debug_x.bin") : debug_x_path;
+    FILE* xf = std::fopen(xpath.c_str(), "wb");
+    if (xf) {
+      std::fwrite(s.dbg_x.contents, 1,
+                  static_cast<size_t>(T) * kHidden * 2u * static_cast<size_t>(kLayers), xf);
+      std::fclose(xf);
+    } else {
+      std::fprintf(stderr, "[text] debug: cannot write %s\n", xpath.c_str());
+    }
+    FILE* af = nullptr;
+    if (!debug_act_path.empty()) af = std::fopen(debug_act_path.c_str(), "w");
+    if (af) std::fprintf(af, "layer,slot,rows,dim,max_ratio,mean_ratio,p95_ratio,max_abs,mean_rms\n");
+    const float* st = static_cast<const float*>(s.dbg_stats.contents);
+    for (int l = 0; l < kLayers; ++l) {
+      for (int sl = 0; sl < kDbgSlots; ++sl) {
+        const float* sp = st + (static_cast<size_t>(l * kDbgSlots + sl) * static_cast<size_t>(T) * 2u);
+        const int dim = kDbgSlotDims[sl];
+        std::vector<double> ratios;
+        ratios.reserve(T);
+        double max_ratio = 0.0, mean_ratio = 0.0, max_abs = 0.0, mean_rms = 0.0;
+        for (int row = 0; row < T; ++row) {
+          const double mx = sp[static_cast<size_t>(row) * 2u];
+          const double rms = sp[static_cast<size_t>(row) * 2u + 1u];
+          const double r = rms > 1e-12 ? mx / rms : 0.0;
+          ratios.push_back(r);
+          max_ratio = std::max(max_ratio, r);
+          mean_ratio += r;
+          max_abs = std::max(max_abs, mx);
+          mean_rms += rms;
+        }
+        mean_ratio /= T;
+        mean_rms /= T;
+        std::sort(ratios.begin(), ratios.end());
+        const double p95 = ratios.empty()
+                               ? 0.0
+                               : ratios[std::min(ratios.size() - 1,
+                                                 static_cast<size_t>(0.95 * ratios.size()))];
+        std::printf(
+            "DBGACT layer=%d slot=%s dim=%d rows=%d max_ratio=%.3f mean_ratio=%.3f "
+            "p95_ratio=%.3f max_abs=%.4f mean_rms=%.4f\n",
+            l, kDbgSlotNames[sl], dim, T, max_ratio, mean_ratio, p95, max_abs, mean_rms);
+        if (af) {
+          std::fprintf(af, "%d,%s,%d,%d,%.4f,%.4f,%.4f,%.5f,%.5f\n", l, kDbgSlotNames[sl], T, dim,
+                       max_ratio, mean_ratio, p95, max_abs, mean_rms);
+        }
+      }
+    }
+    if (af) std::fclose(af);
+    if (s.dbg_act && debug_act_layer >= 0 && debug_act_layer < kLayers) {
+      size_t elems = 0;
+      for (int sl = 0; sl < kDbgSlots; ++sl) elems += static_cast<size_t>(kDbgSlotDims[sl]);
+      const std::string apath = debug_act_dump_path.empty()
+                                    ? std::string("/tmp/dexter_debug_act.bin")
+                                    : debug_act_dump_path;
+      FILE* df = std::fopen(apath.c_str(), "wb");
+      if (df) {
+        std::fwrite(s.dbg_act.contents, 1, static_cast<size_t>(T) * elems * 2u, df);
+        std::fclose(df);
+      } else {
+        std::fprintf(stderr, "[text] debug: cannot write %s\n", apath.c_str());
+      }
+    }
+  }
   return true;
 }
 
@@ -1380,16 +1738,17 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>& hidden, s
 // FP32 heads (CPU, Accelerate sgemm for projections).
 // ---------------------------------------------------------------------------
 void layernorm_row(const float* x, int n, float eps, float* out) {
-  double sum = 0.0;
-  for (int i = 0; i < n; ++i) sum += x[i];
-  const float mean = static_cast<float>(sum / n);
-  double var = 0.0;
-  for (int i = 0; i < n; ++i) {
-    const float d = x[i] - mean;
-    var += static_cast<double>(d) * d;
-  }
-  const float inv = 1.0f / std::sqrt(static_cast<float>(var / n) + eps);
-  for (int i = 0; i < n; ++i) out[i] = (x[i] - mean) * inv;
+  // Vectorized vDSP path (the 921 image-token rows dominated CPU heads time:
+  // ~1.0 ms -> ~0.1 ms; parity verified on all golden fixtures).
+  float sum = 0.0f;
+  vDSP_sve(x, 1, &sum, static_cast<vDSP_Length>(n));
+  const float negmean = -sum / static_cast<float>(n);
+  vDSP_vsadd(x, 1, &negmean, out, 1, static_cast<vDSP_Length>(n));
+  float ss = 0.0f;
+  vDSP_svesq(out, 1, &ss, static_cast<vDSP_Length>(n));
+  const float inv =
+      1.0f / std::sqrt(ss / static_cast<float>(n) + eps);
+  vDSP_vsmul(out, 1, &inv, out, 1, static_cast<vDSP_Length>(n));
 }
 
 inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
@@ -1406,6 +1765,12 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     return false;
   }
 
+  const bool dbg_heads = std::getenv("DEXTER_DEBUG_HEADS") != nullptr;
+  auto now = []() { return std::chrono::steady_clock::now(); };
+  auto ms = [](auto a, auto b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+  };
+  auto th0 = now();
   // status_vec = concat(H[T-4], H[T-3]); action_vec = concat(H[T-2], H[T-1])
   std::vector<float> status_vec(2048), action_vec(2048);
   std::memcpy(status_vec.data(), hidden + static_cast<size_t>(T - 4) * 1024, 1024 * sizeof(float));
@@ -1452,6 +1817,7 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     if (masked[j] > masked[gesture]) gesture = j;
   }
   res.gesture = gesture;
+  const auto th1 = now();
 
   // Pointer head.
   std::vector<float> action_normed(2048);
@@ -1460,6 +1826,7 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
   cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, 1, 256, 2048, 1.0f, action_normed.data(), 2048,
               heads.query_w, 2048, 0.0f, query.data(), 256);
   for (int j = 0; j < 256; ++j) query[j] += heads.query_b[j];
+  const auto th2 = now();
 
   // Image tokens: image_mask = all(image_sizes > 0).
   std::vector<int> img_tokens;
@@ -1477,6 +1844,7 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     layernorm_row(hidden + static_cast<size_t>(img_tokens[k]) * 1024, 1024, 1e-5f,
                   img_normed.data() + static_cast<size_t>(k) * 1024);
   }
+  const auto th3 = now();
   std::vector<float> key_in(static_cast<size_t>(N) * 1026);
   for (int k = 0; k < N; ++k) {
     float* row = key_in.data() + static_cast<size_t>(k) * 1026;
@@ -1485,6 +1853,7 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     row[1024] = in.image_positions[2 * t];
     row[1025] = in.image_positions[2 * t + 1];
   }
+  const auto th4 = now();
   std::vector<float> key_out(static_cast<size_t>(N) * 256);
   cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, N, 256, 1026, 1.0f, key_in.data(), 1026, heads.key_w, 1026,
               0.0f, key_out.data(), 256);
@@ -1492,6 +1861,7 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     float* row = key_out.data() + static_cast<size_t>(k) * 256;
     for (int j = 0; j < 256; ++j) row[j] += heads.key_b[j];
   }
+  const auto th5 = now();
   std::vector<float> prompt_normed(static_cast<size_t>(P) * 1024);
   for (int t = 0; t < P; ++t) {
     layernorm_row(hidden + static_cast<size_t>(t) * 1024, 1024, 1e-5f,
@@ -1505,6 +1875,7 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     for (int j = 0; j < 256; ++j) row[j] += heads.prompt_b[j];
   }
   const int Q = P + 1;
+  const auto th6 = now();
   std::vector<float> queries(static_cast<size_t>(Q) * 256);
   std::memcpy(queries.data(), query.data(), 256 * sizeof(float));
   std::memcpy(queries.data() + 256, pq.data(), static_cast<size_t>(P) * 256 * sizeof(float));
@@ -1514,6 +1885,7 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
   const float score_scale = 1.0f / std::sqrt(256.0f);
   for (size_t i = 0; i < scores.size(); ++i) scores[i] *= score_scale;
 
+  const auto th7 = now();
   // heatmap = logsumexp over queries dim.
   std::vector<float> heat(N);
   for (int k = 0; k < N; ++k) {
@@ -1524,6 +1896,7 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     heat[k] = mx + static_cast<float>(std::log(sum));
   }
 
+  const auto th8 = now();
   // Global-first pointer decode.
   std::vector<int> is_crop(N);
   for (int k = 0; k < N; ++k) is_crop[k] = (in.segment[img_tokens[k]] == 2) ? 1 : 0;
@@ -1649,6 +2022,14 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     res.actions[row][4] = scroll;
   }
   res.step_status = 0;
+  if (dbg_heads) {
+    const auto th9 = now();
+    std::fprintf(stderr,
+                 "HEADS gesture=%.3f query=%.3f norm_img=%.3f keyin=%.3f keygemm=%.3f "
+                 "prompt=%.3f scores=%.3f heat=%.3f decode=%.3f total=%.3f\n",
+                 ms(th0, th1), ms(th1, th2), ms(th2, th3), ms(th3, th4), ms(th4, th5),
+                 ms(th5, th6), ms(th6, th7), ms(th7, th8), ms(th8, th9), ms(th0, th9));
+  }
   return true;
 }
 
@@ -1672,7 +2053,7 @@ bool TextEngine::init(const std::string& weights_bin_path, std::string* err) {
 }
 
 bool TextEngine::run_backbone(const TextInputs& in, std::vector<float>& hidden, std::string* err) {
-  return impl_->inner.run_backbone_impl(in, hidden, err);
+  return impl_->inner.run_backbone_impl(in, &hidden, nullptr, err);
 }
 
 bool TextEngine::run_heads(const TextInputs& in, const float* hidden, StepResult& res, std::string* err) {
@@ -1680,9 +2061,10 @@ bool TextEngine::run_heads(const TextInputs& in, const float* hidden, StepResult
 }
 
 bool TextEngine::run(const TextInputs& in, StepResult& res, std::string* err) {
-  std::vector<float> hidden;
-  if (!run_backbone(in, hidden, err)) return false;
-  return run_heads(in, hidden.data(), res, err);
+  // Run heads directly from the shared hidden_f32 scratch buffer (avoids a
+  // 4.6 MB GPU->CPU copy per step; run_heads_impl only needs the last 4 rows
+  // plus the image/prompt rows).
+  return impl_->inner.run_backbone_impl(in, nullptr, &res, err);
 }
 
 // Test-only helper: run only the input embedding gather (for comparing embeds.npy).
