@@ -782,14 +782,14 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
   if (!e_skip || !*e_skip) e_skip = std::getenv("DEXTER_LANG_INT8_KEEP_FP16");
   // FWHT parity scheme: hybrid default runs the 24 MLP pairs (gate/up/down),
   // FullAttn q_proj and GDN in_proj_qkv/in_proj_z/out_proj in rotated INT8,
-  // except GDN layer 1 in_proj_qkv/out_proj and FullAttn k/v/o which stay FP16
+  // except GDN layer 1 in_proj_qkv/in_proj_z/out_proj and FullAttn k/v/o which stay FP16
   // (parity-safe subset verified on all 19 golden fixtures + WS replay; adding
   // FullAttn k/v/o or any other GDN layer flips drag_slider_f001).
   // Legacy unrotated sidecars keep the old parity-verified default
   // (layer0.in_proj_z FP16).
   if (!e_skip || !*e_skip)
     e_skip = (int8_rotation_b > 0)
-                 ? "k_proj,v_proj,o_proj,layer1.in_proj_qkv,layer1.out_proj"
+                 ? "k_proj,v_proj,o_proj,layer1.in_proj_qkv,layer1.in_proj_z,layer1.out_proj"
                  : "layer0.in_proj_z";
   skip = SkipSpec::parse(e_skip);
 
