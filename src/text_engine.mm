@@ -55,10 +55,38 @@ struct WTensor {
 
 struct OwnWeights {
   void* map = nullptr;
+  int fd = -1;
   size_t size = 0;
   std::unordered_map<std::string, WTensor> tensors;
-  ~OwnWeights() {
+  ~OwnWeights() { unload(); }
+  void unload() {
     if (map) munmap(map, size);
+    map = nullptr;
+    if (fd >= 0) ::close(fd);
+    fd = -1;
+    size = 0;
+    tensors.clear();
+  }
+  // Drops page-aligned interior pages of a copied tensor from the mapping so
+  // the source file pages do not accumulate in RSS while staging. The pages
+  // are replaced via MAP_FIXED with a fresh mapping of the same file range:
+  // resident pages are released immediately while the address range stays
+  // mapped as a whole, so unload() can munmap() it without leaving holes that
+  // later allocations could reuse. Pages shared with neighboring tensors are
+  // left mapped and dropped by unload().
+  void drop_pages(const void* data, size_t nbytes) {
+    if (!map || fd < 0 || !data || nbytes == 0) return;
+    static const size_t pg = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t base = reinterpret_cast<uintptr_t>(map);
+    const uintptr_t a = reinterpret_cast<uintptr_t>(data);
+    const uintptr_t b = a + nbytes;
+    if (a < base || b > base + size) return;
+    const uintptr_t pmask = ~(static_cast<uintptr_t>(pg) - 1);
+    const uintptr_t start = (a + pg - 1) & pmask;
+    const uintptr_t end = b & pmask;
+    if (end <= start) return;
+    ::mmap(reinterpret_cast<void*>(start), end - start, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd,
+           static_cast<off_t>(start - base));
   }
   bool load(const std::string& path, std::string* err);
   const WTensor* find(const std::string& name) const {
@@ -80,8 +108,8 @@ bool OwnWeights::load(const std::string& path, std::string* err) {
     return false;
   }
   size = static_cast<size_t>(st.st_size);
+  this->fd = fd;
   map = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-  ::close(fd);
   if (map == MAP_FAILED) {
     map = nullptr;
     if (err) *err = "mmap failed: " + path;
@@ -395,7 +423,8 @@ id<MTLBuffer> make_buffer(id<MTLDevice> dev, const void* data, size_t bytes) {
   return [dev newBufferWithBytes:data length:bytes options:MTLResourceStorageModeShared];
 }
 
-id<MTLBuffer> weight_buffer(id<MTLDevice> dev, const WTensor* t, const char* name, std::string* err) {
+id<MTLBuffer> weight_buffer(OwnWeights& w, id<MTLDevice> dev, const WTensor* t, const char* name,
+                           std::string* err) {
   if (!t) {
     if (err) *err = std::string("missing tensor: ") + name;
     return nil;
@@ -404,7 +433,9 @@ id<MTLBuffer> weight_buffer(id<MTLDevice> dev, const WTensor* t, const char* nam
     if (err) *err = std::string("expected fp16 tensor: ") + name;
     return nil;
   }
-  return make_buffer(dev, t->data, tensor_bytes(t));
+  id<MTLBuffer> b = make_buffer(dev, t->data, tensor_bytes(t));
+  if (b) w.drop_pages(t->data, tensor_bytes(t));
+  return b;
 }
 
 // W8A8 int8 weight buffer (int8 [N,K] row-major + fp32 per-output-row scale).
@@ -455,6 +486,7 @@ struct HeadWeights {
   const float* status_b = nullptr;     // [3]
   const float* step_w = nullptr;       // [7,2048]
   const float* step_b = nullptr;       // [7]
+  std::vector<std::vector<float>> head_storage;  // heap copies (mmap dropped after init)
   std::vector<uint16_t> head_tokens_f16;  // [4,1024] fp16 copy for backbone gather
 };
 
@@ -650,12 +682,14 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
 
   // Backbone top-level tensors.
   const std::string lm = "model.vlm_with_expert.vlm.model.language_model.";
-  embed_tokens = weight_buffer(dev, weights.find(lm + "embed_tokens.weight"),
+  embed_tokens = weight_buffer(weights, dev, weights.find(lm + "embed_tokens.weight"),
                                (lm + "embed_tokens.weight").c_str(), err);
   if (!embed_tokens) return false;
-  state_proj_w = weight_buffer(dev, weights.find("model.state_proj.weight"), "model.state_proj.weight", err);
+  state_proj_w = weight_buffer(weights, dev, weights.find("model.state_proj.weight"),
+                               "model.state_proj.weight", err);
   if (!state_proj_w) return false;
-  state_proj_b = weight_buffer(dev, weights.find("model.state_proj.bias"), "model.state_proj.bias", err);
+  state_proj_b = weight_buffer(weights, dev, weights.find("model.state_proj.bias"),
+                               "model.state_proj.bias", err);
   if (!state_proj_b) return false;
   {
     const WTensor* t = weights.find(lm + "norm.weight");
@@ -664,17 +698,23 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
       return false;
     }
     final_norm_w = make_buffer(dev, t->data, tensor_bytes(t));
+    if (final_norm_w) weights.drop_pages(t->data, tensor_bytes(t));
   }
 
-  // Heads tensors (CPU mmap fp32).
+  // Heads tensors (CPU fp32): copy out of the weights mmap into heap storage so
+  // the mapping can be released once all Metal weight buffers are uploaded.
   {
+    heads.head_storage.reserve(12);
     auto getf = [&](const char* n) -> const float* {
       const WTensor* t = weights.find(n);
       if (!t || !t->is_fp32) {
         if (err) *err = std::string("missing fp32 head tensor: ") + n;
         return nullptr;
       }
-      return t->f32();
+      size_t elems = 1;
+      for (uint64_t d : t->shape) elems *= static_cast<size_t>(d);
+      heads.head_storage.emplace_back(t->f32(), t->f32() + elems);
+      return heads.head_storage.back().data();
     };
     if (!(heads.head_tokens = getf("model.head_tokens.weight"))) return false;
     if (!(heads.query_w = getf("model.pointer_head.query.weight"))) return false;
@@ -707,7 +747,9 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
         if (err) *err = "unexpected dtype for " + name;
         return nil;
       }
-      return make_buffer(dev, t->data, tensor_bytes(t));
+      id<MTLBuffer> b = make_buffer(dev, t->data, tensor_bytes(t));
+      if (b) weights.drop_pages(t->data, tensor_bytes(t));
+      return b;
     };
     // Big linears: load int8 from the sidecar when enabled and not skipped,
     // otherwise upload the fp16 weight (FP16 fallback path).
@@ -746,7 +788,7 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
         }
         // Not in sidecar: fall back to fp16 for this tensor.
       }
-      id<MTLBuffer> b = weight_buffer(dev, t, name.c_str(), err);
+      id<MTLBuffer> b = weight_buffer(weights, dev, t, name.c_str(), err);
       if (!b) load_ok = false;
       return b;
     };
@@ -777,8 +819,10 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
       if (!(L.dt_bias = buf("linear_attn.dt_bias", true))) return false;
     }
   }
-  // All int8 tensors have been copied into Metal buffers; release the sidecar
-  // mmap so its pages do not linger in RSS.
+  // All fp16 and int8 tensors have been copied into Metal buffers / head heap
+  // storage; release the weights.bin and sidecar mmaps so their pages do not
+  // linger in RSS (Phase 2.5 RSS fix).
+  weights.unload();
   i8w.reset();
   return true;
 }

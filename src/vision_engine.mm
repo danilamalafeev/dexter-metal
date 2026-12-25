@@ -285,6 +285,7 @@ struct VisionEngine::Impl {
   bool i8_merger_ = false;
   uint32_t block_mask_[12] = {};
   I8Sidecar i8_sidecar_;
+  std::vector<uint16_t> pos_embed_;  // CPU copy of pos_embed [2304, 768] fp16
 
   BlockW blocks[12];
   id<MTLBuffer> patch_w = nil, patch_b = nil;
@@ -578,12 +579,12 @@ struct VisionEngine::Impl {
       return false;
     }
     const int N = gh * gw;
-    const Tensor* pos_t = require_tensor(
-        "model.vlm_with_expert.vlm.model.visual.pos_embed.weight", err);
-    if (!pos_t) return false;
-    const uint16_t* pos_w = reinterpret_cast<const uint16_t*>(tensor_bytes(pos_t));
-
     const int side = 48;
+    if (pos_embed_.size() < size_t(side * side) * kHidden) {
+      if (err) *err = "missing pos_embed weight copy";
+      return false;
+    }
+    const uint16_t* pos_w = pos_embed_.data();
     std::vector<float> rows = linspace_f32(0.0f, float(side - 1), gh);
     std::vector<float> cols = linspace_f32(0.0f, float(side - 1), gw);
 
@@ -807,6 +808,22 @@ struct VisionEngine::Impl {
     }
     if (!(merger_fc1_b = make_weight_buffer(base + "merger.linear_fc1.bias", err))) return false;
     if (!(merger_fc2_b = make_weight_buffer(base + "merger.linear_fc2.bias", err))) return false;
+
+    // Keep only the tiny pos_embed table needed lazily by build_grid_tables();
+    // all other vision weights now live in Metal buffers. Drop both the
+    // weights.bin mapping and the optional INT8 sidecar file copy so their
+    // pages do not stay resident (Phase 2.5 RSS fix).
+    {
+      const Tensor* pos_t = require_tensor(
+          "model.vlm_with_expert.vlm.model.visual.pos_embed.weight", err);
+      if (!pos_t) return false;
+      size_t n = 1;
+      for (uint64_t d : pos_t->shape) n *= static_cast<size_t>(d);
+      pos_embed_.resize(n);
+      std::memcpy(pos_embed_.data(), tensor_bytes(pos_t), n * sizeof(uint16_t));
+    }
+    weights_.unload();
+    i8_sidecar_ = I8Sidecar();
 
     patches_buf = make_shared(size_t(kMaxNP) * 1536 * 2);  // CPU memcpy input
     x_buf = make_private(size_t(kMaxNP) * kHidden * 2);

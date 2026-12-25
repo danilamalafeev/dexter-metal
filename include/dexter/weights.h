@@ -27,6 +27,9 @@ class Weights {
   Weights& operator=(const Weights&) = delete;
 
   bool load(const std::string& path, std::string* err);
+  // Drops the file mapping and tensor table. Call once all weights have been
+  // copied into Metal buffers / CPU-owned storage so mapped pages leave RSS.
+  void unload();
   const Tensor* find(const std::string& name) const;
   const std::unordered_map<std::string, Tensor>& all() const { return tensors_; }
 

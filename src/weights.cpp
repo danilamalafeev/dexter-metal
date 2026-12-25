@@ -8,10 +8,13 @@
 
 namespace dexter {
 
-Weights::~Weights() {
+Weights::~Weights() { unload(); }
+
+void Weights::unload() {
   if (map_ && map_ != MAP_FAILED) munmap(map_, size_);
   map_ = nullptr;
   size_ = 0;
+  tensors_.clear();
 }
 
 bool Weights::load(const std::string& path, std::string* err) {
