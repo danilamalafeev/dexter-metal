@@ -1,9 +1,32 @@
+# Build outputs
 build/
-build_track2/
+build_clean/
+build_track*/
+build_*/
+
+# Local model weights & binaries
 models/
+*.safetensors
+*.bin
+
+# Environment & secrets
+.env
+.env.*
+
+# Python & tooling caches
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.pytest_cache/
+
+# Logs, OS & temporary artifacts
 *.log
+*.part
+*.tmp
+*.bak
+*.swp
 .DS_Store
 .worktrees/
-__pycache__/
 research tmp/
 tests/golden/
