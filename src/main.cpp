@@ -1,12 +1,16 @@
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <string>
 #include <vector>
 
 #include "dexter/api.h"
+#include "dexter/pipeline.h"
 #include "dexter/text_engine.h"
 #include "dexter/tokenizer.h"
 #include "dexter/vision_engine.h"
@@ -20,18 +24,28 @@ class RealModelRunner : public ModelRunner {
     const std::string weights_bin = weights_dir + "/weights.bin";
     if (!vision_.init(weights_bin, err)) return false;
     if (!text_.init(weights_bin, err)) return false;
+    // Single-CB pipeline resources (queue + half-token embed PSO) are created
+    // up front so no lazy init happens on the first real session request.
+    std::string perr;
+    pipeline_ok_ = pipeline_init(&perr);
+    if (!pipeline_ok_) {
+      std::fprintf(stderr, "[pipeline] single-CB init failed (%s); using legacy 3-CB path\n",
+                   perr.c_str());
+    }
     return true;
   }
 
   bool run(const RawFire& fire, StepResult& result, std::string* err) override {
+    static const bool prof = std::getenv("DEXTER_STEP_PROFILE") != nullptr;
+    auto now = []() { return std::chrono::steady_clock::now(); };
+    auto ms = [](auto a, auto b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    std::chrono::steady_clock::time_point m0{}, m1{}, m2{};
+    if (prof) m0 = now();
     Preprocessed pre;
     if (!preprocess_fire(fire, tokenizer_, pre, err)) return false;
-    std::vector<float> frame_tokens;
-    if (!vision_.encode(pre.frame_patches.data(), pre.frame_gh, pre.frame_gw, frame_tokens, err))
-      return false;
-    std::vector<float> fovea_tokens;
-    if (!vision_.encode(pre.fovea_patches.data(), pre.fovea_gh, pre.fovea_gw, fovea_tokens, err))
-      return false;
+    if (prof) m1 = now();
 
     TextInputs ti;
     ti.seq_len = pre.seq_len;
@@ -41,9 +55,7 @@ class RealModelRunner : public ModelRunner {
     ti.index = pre.index.data();
     ti.positions = pre.positions.data();
     ti.projection_state = pre.projection_state.data();
-    ti.vit_frame_tokens = frame_tokens.data();
     ti.frame_tokens = (pre.frame_gh / 2) * (pre.frame_gw / 2);
-    ti.vit_fovea_tokens = fovea_tokens.data();
     ti.fovea_tokens = (pre.fovea_gh / 2) * (pre.fovea_gw / 2);
     ti.image_positions = pre.image_positions.data();
     ti.image_sizes = pre.image_sizes.data();
@@ -54,8 +66,37 @@ class RealModelRunner : public ModelRunner {
     } else {
       for (int i = 0; i < 5; ++i) ti.newest_state_raw[i] = fire.states.back()[i];
     }
+
+    static const bool disable_single_cb = std::getenv("DEXTER_NO_SINGLE_CB") != nullptr;
+    if (pipeline_ok_ && !disable_single_cb) {
+      ti.vit_frame_tokens = nullptr;
+      ti.vit_fovea_tokens = nullptr;
+      if (!run_single_cb_step(vision_, text_, pre, ti, result, err)) return false;
+      result.ms_prep = pre.prep_ms;
+      if (prof) {
+        m2 = now();
+        std::fprintf(stderr, "MPROF prep=%.3f single_cb=%.3f total=%.3f\n", ms(m0, m1),
+                     ms(m1, m2), ms(m0, m2));
+      }
+      return true;
+    }
+
+    // Legacy multi-CB path (fallback / DEXTER_NO_SINGLE_CB=1).
+    if (!vision_.encode(pre.frame_patches.data(), pre.frame_gh, pre.frame_gw, frame_tokens_,
+                        err))
+      return false;
+    if (!vision_.encode(pre.fovea_patches.data(), pre.fovea_gh, pre.fovea_gw, fovea_tokens_,
+                        err))
+      return false;
+    ti.vit_frame_tokens = frame_tokens_.data();
+    ti.vit_fovea_tokens = fovea_tokens_.data();
     if (!text_.run(ti, result, err)) return false;
     result.ms_prep = pre.prep_ms;
+    if (prof) {
+      m2 = now();
+      std::fprintf(stderr, "MPROF prep=%.3f legacy=%.3f total=%.3f\n", ms(m0, m1), ms(m1, m2),
+                   ms(m0, m2));
+    }
     return true;
   }
 
@@ -63,6 +104,9 @@ class RealModelRunner : public ModelRunner {
   Tokenizer tokenizer_;
   VisionEngine vision_;
   TextEngine text_;
+  bool pipeline_ok_ = false;
+  std::vector<float> frame_tokens_;  // legacy path reuse (no per-step alloc)
+  std::vector<float> fovea_tokens_;
 };
 }  // namespace dexter
 
@@ -89,6 +133,16 @@ bool parse_double(const std::string& s, double& out) {
 
 int main(int argc, char** argv) {
   using namespace dexter;
+  // Low-latency scheduling hint for the synchronous serving loop: default on
+  // (user-interactive QoS, inherited by the prep worker pool created during
+  // warmup), opt out with DEXTER_QOS=0. Reduces p95 tail from host CPU
+  // contention without touching the protocol or timing definitions.
+  bool qos_enable = true;
+  if (const char* q = std::getenv("DEXTER_QOS")) {
+    std::string v(q);
+    if (v.empty() || v == "0" || v == "false" || v == "off" || v == "no") qos_enable = false;
+  }
+  if (qos_enable) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
   std::string host = "127.0.0.1";
   int port = 8765;
   std::string weights_dir = "models/dexter-1-0.8b";

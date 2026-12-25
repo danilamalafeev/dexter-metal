@@ -574,6 +574,18 @@ struct Impl {
     size_t cap = 0;
   };
   CachedBuf in_token_ids, in_segment, in_index, in_proj_state, in_frame, in_fovea, in_cos, in_sin;
+  // MRoPE table cache (positions -> cos/sin): repeated position layouts skip
+  // transcendental recomputation and the cos/sin device upload entirely.
+  std::vector<int32_t> rope_pos_cache;
+  int rope_T_cache = 0;
+  // Persistent FP32 head workspaces: reuse capacities across steps instead of
+  // allocating/freeing ~12 MB of large vectors every step (page-fault churn).
+  struct HeadScratch {
+    std::vector<float> status_vec, action_vec, action_normed, query;
+    std::vector<int> img_tokens;
+    std::vector<float> img_normed, key_in, key_out, prompt_normed, pq, queries, scores, heat;
+    std::vector<int> is_crop, nearby, mask, cand;
+  } head_scratch;
 
   LayerWeights layers[kLayers];
   HeadWeights heads;
@@ -588,7 +600,10 @@ struct Impl {
   bool ensure_scratch(int cap, std::string* err);
   id<MTLComputePipelineState> make_pso(const char* name, std::string* err);
   bool run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, StepResult* res_out,
-                         std::string* err);
+                         std::string* err, id<MTLCommandBuffer> ext_cb = nil,
+                         void* embed_pso_override = nullptr,
+                         const void* frame_tokens_dev = nullptr, int frame_tokens_dev_n = 0,
+                         const void* fovea_tokens_dev = nullptr, int fovea_tokens_dev_n = 0);
   bool run_embed_impl(const TextInputs& in, std::vector<float>& embeds, std::string* err);
   bool run_heads_impl(const TextInputs& in, const float* hidden, StepResult& res, std::string* err);
 
@@ -1104,10 +1119,16 @@ static id<MTLBuffer> cached_upload(id<MTLDevice> dev, Impl::CachedBuf& cb, const
   return cb.b;
 }
 
-bool prepare_inputs(Impl* I, const TextInputs& in, RunInputs& r, std::string* err) {
+bool prepare_inputs(Impl* I, const TextInputs& in, RunInputs& r, std::string* err,
+                    const void* frame_tokens_dev = nullptr, int frame_tokens_dev_n = 0,
+                    const void* fovea_tokens_dev = nullptr, int fovea_tokens_dev_n = 0) {
   const int T = in.seq_len;
+  const bool use_frame_dev =
+      frame_tokens_dev != nullptr && in.frame_tokens > 0 && frame_tokens_dev_n == in.frame_tokens;
+  const bool use_fovea_dev =
+      fovea_tokens_dev != nullptr && in.fovea_tokens > 0 && fovea_tokens_dev_n == in.fovea_tokens;
   if (T <= 0 || !in.segment || !in.index || !in.positions || !in.projection_state ||
-      !in.vit_frame_tokens || !in.vit_fovea_tokens) {
+      (!use_frame_dev && !in.vit_frame_tokens) || (!use_fovea_dev && !in.vit_fovea_tokens)) {
     if (err) *err = "invalid TextInputs (null pointer or seq_len<=0)";
     return false;
   }
@@ -1141,12 +1162,33 @@ bool prepare_inputs(Impl* I, const TextInputs& in, RunInputs& r, std::string* er
 
   const size_t frame_n = static_cast<size_t>(std::max(r.frame_tokens, 1)) * kHidden;
   const size_t fovea_n = static_cast<size_t>(std::max(r.fovea_tokens, 1)) * kHidden;
-  r.frame_tokens_b = cached_upload(I->dev, I->in_frame, in.vit_frame_tokens,
-                                   frame_n * sizeof(float));
-  r.fovea_tokens_b = cached_upload(I->dev, I->in_fovea, in.vit_fovea_tokens,
-                                   fovea_n * sizeof(float));
+  if (use_frame_dev) {
+    r.frame_tokens_b = (__bridge id<MTLBuffer>)frame_tokens_dev;
+  } else {
+    r.frame_tokens_b = cached_upload(I->dev, I->in_frame, in.vit_frame_tokens,
+                                     frame_n * sizeof(float));
+  }
+  if (use_fovea_dev) {
+    r.fovea_tokens_b = (__bridge id<MTLBuffer>)fovea_tokens_dev;
+  } else {
+    r.fovea_tokens_b = cached_upload(I->dev, I->in_fovea, in.vit_fovea_tokens,
+                                     fovea_n * sizeof(float));
+  }
 
-  // MRoPE tables (fp16, [T,32]) per spec §2.5.
+  // MRoPE tables (fp16, [T,32]) per spec §2.5. Positions are deterministic
+  // given the sequence layout, so identical consecutive layouts reuse the
+  // cached table/device buffer without trig or upload.
+  const size_t pos_elems = static_cast<size_t>(T) * 3;
+  const bool rope_cached =
+      I->rope_T_cache == T && I->rope_pos_cache.size() == pos_elems &&
+      I->in_cos.b != nil && I->in_sin.b != nil &&
+      std::memcmp(I->rope_pos_cache.data(), in.positions,
+                  pos_elems * sizeof(int32_t)) == 0;
+  if (rope_cached) {
+    r.cos_tab = I->in_cos.b;
+    r.sin_tab = I->in_sin.b;
+    return true;
+  }
   std::vector<uint16_t> cos_h(static_cast<size_t>(T) * 32), sin_h(static_cast<size_t>(T) * 32);
   float inv[32];
   for (int i = 0; i < 32; ++i) {
@@ -1208,14 +1250,19 @@ bool prepare_inputs(Impl* I, const TextInputs& in, RunInputs& r, std::string* er
   }
   r.cos_tab = cached_upload(I->dev, I->in_cos, cos_h.data(), cos_h.size() * 2);
   r.sin_tab = cached_upload(I->dev, I->in_sin, sin_h.data(), sin_h.size() * 2);
+  if (r.cos_tab && r.sin_tab) {
+    I->rope_pos_cache.assign(in.positions, in.positions + pos_elems);
+    I->rope_T_cache = T;
+  }
   return true;
 }
 
-void encode_embed(Impl* I, id<MTLComputeCommandEncoder> enc, const RunInputs& r, id<MTLBuffer> out) {
+void encode_embed(Impl* I, id<MTLComputeCommandEncoder> enc, const RunInputs& r, id<MTLBuffer> out,
+                  id<MTLComputePipelineState> embed_pso = nil) {
   struct EmbedParams {
     int T, frame_tokens, fovea_tokens;
   } ep{r.T, r.frame_tokens, r.fovea_tokens};
-  [enc setComputePipelineState:I->pso_embed];
+  [enc setComputePipelineState:embed_pso ? embed_pso : I->pso_embed];
   [enc setBuffer:r.token_ids offset:0 atIndex:0];
   [enc setBuffer:r.segment offset:0 atIndex:1];
   [enc setBuffer:r.index offset:0 atIndex:2];
@@ -1253,20 +1300,30 @@ bool Impl::run_embed_impl(const TextInputs& in, std::vector<float>& embeds, std:
 }
 
 bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, StepResult* res_out,
-                             std::string* err) {
+                             std::string* err, id<MTLCommandBuffer> ext_cb,
+                             void* embed_pso_override, const void* frame_tokens_dev,
+                             int frame_tokens_dev_n, const void* fovea_tokens_dev,
+                             int fovea_tokens_dev_n) {
   RunInputs r;
-  if (!prepare_inputs(this, in, r, err)) return false;
+  if (!prepare_inputs(this, in, r, err, frame_tokens_dev, frame_tokens_dev_n, fovea_tokens_dev,
+                      fovea_tokens_dev_n))
+    return false;
   const int T = r.T;
-  if (!ensure_scratch(r.cap, err)) return false;
+  // Pre-size scratch for long task prompts so the first session call after the
+  // warmup probe never reallocates ~130 MB mid-session.
+  const int scratch_cap = r.cap < 1280 ? 1280 : r.cap;
+  if (!ensure_scratch(scratch_cap, err)) return false;
   Scratch& s = scratch;
 
-  id<MTLCommandBuffer> cb = [queue commandBuffer];
+  id<MTLCommandBuffer> cb = ext_cb ? ext_cb : [queue commandBuffer];
   if (!cb) {
     if (err) *err = "failed to create command buffer";
     return false;
   }
   id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-  encode_embed(this, enc, r, s.x);
+  id<MTLComputePipelineState> embed_pso =
+      embed_pso_override ? (__bridge id<MTLComputePipelineState>)embed_pso_override : nil;
+  encode_embed(this, enc, r, s.x, embed_pso);
 
   // Fused centred RMSNorm + W8A8 int8 activation quant (dim 1024).
   auto enc_rmsnorm_q = [&](id<MTLBuffer> inb, id<MTLBuffer> wb, id<MTLBuffer> outb,
@@ -1656,6 +1713,9 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
 
   enc_rmsnorm(enc, s.x, final_norm_w, s.hidden_f32, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f, true);
   [enc endEncoding];
+  // External command buffer mode (single-CB pipeline): caller commits/waits
+  // and then calls run_heads_after_backbone on hidden_f32.
+  if (ext_cb) return true;
   [cb commit];
   [cb waitUntilCompleted];
   if (cb.status != MTLCommandBufferStatusCompleted) {
@@ -1771,8 +1831,12 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     return std::chrono::duration<double, std::milli>(b - a).count();
   };
   auto th0 = now();
+  auto& hs = head_scratch;
   // status_vec = concat(H[T-4], H[T-3]); action_vec = concat(H[T-2], H[T-1])
-  std::vector<float> status_vec(2048), action_vec(2048);
+  hs.status_vec.resize(2048);
+  hs.action_vec.resize(2048);
+  std::vector<float>& status_vec = hs.status_vec;
+  std::vector<float>& action_vec = hs.action_vec;
   std::memcpy(status_vec.data(), hidden + static_cast<size_t>(T - 4) * 1024, 1024 * sizeof(float));
   std::memcpy(status_vec.data() + 1024, hidden + static_cast<size_t>(T - 3) * 1024, 1024 * sizeof(float));
   std::memcpy(action_vec.data(), hidden + static_cast<size_t>(T - 2) * 1024, 1024 * sizeof(float));
@@ -1820,16 +1884,19 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
   const auto th1 = now();
 
   // Pointer head.
-  std::vector<float> action_normed(2048);
+  hs.action_normed.resize(2048);
+  std::vector<float>& action_normed = hs.action_normed;
   layernorm_row(action_vec.data(), 2048, 1e-5f, action_normed.data());
-  std::vector<float> query(256);
+  hs.query.resize(256);
+  std::vector<float>& query = hs.query;
   cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, 1, 256, 2048, 1.0f, action_normed.data(), 2048,
               heads.query_w, 2048, 0.0f, query.data(), 256);
   for (int j = 0; j < 256; ++j) query[j] += heads.query_b[j];
   const auto th2 = now();
 
   // Image tokens: image_mask = all(image_sizes > 0).
-  std::vector<int> img_tokens;
+  std::vector<int>& img_tokens = hs.img_tokens;
+  img_tokens.clear();
   img_tokens.reserve(T);
   for (int t = 0; t < T; ++t) {
     if (in.image_sizes[2 * t] > 0.0f && in.image_sizes[2 * t + 1] > 0.0f) img_tokens.push_back(t);
@@ -1839,13 +1906,15 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     if (err) *err = "pointer head: no image tokens";
     return false;
   }
-  std::vector<float> img_normed(static_cast<size_t>(N) * 1024);
+  hs.img_normed.resize(static_cast<size_t>(N) * 1024);
+  std::vector<float>& img_normed = hs.img_normed;
   for (int k = 0; k < N; ++k) {
     layernorm_row(hidden + static_cast<size_t>(img_tokens[k]) * 1024, 1024, 1e-5f,
                   img_normed.data() + static_cast<size_t>(k) * 1024);
   }
   const auto th3 = now();
-  std::vector<float> key_in(static_cast<size_t>(N) * 1026);
+  hs.key_in.resize(static_cast<size_t>(N) * 1026);
+  std::vector<float>& key_in = hs.key_in;
   for (int k = 0; k < N; ++k) {
     float* row = key_in.data() + static_cast<size_t>(k) * 1026;
     std::memcpy(row, img_normed.data() + static_cast<size_t>(k) * 1024, 1024 * sizeof(float));
@@ -1854,7 +1923,8 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     row[1025] = in.image_positions[2 * t + 1];
   }
   const auto th4 = now();
-  std::vector<float> key_out(static_cast<size_t>(N) * 256);
+  hs.key_out.resize(static_cast<size_t>(N) * 256);
+  std::vector<float>& key_out = hs.key_out;
   cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, N, 256, 1026, 1.0f, key_in.data(), 1026, heads.key_w, 1026,
               0.0f, key_out.data(), 256);
   for (int k = 0; k < N; ++k) {
@@ -1862,12 +1932,14 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     for (int j = 0; j < 256; ++j) row[j] += heads.key_b[j];
   }
   const auto th5 = now();
-  std::vector<float> prompt_normed(static_cast<size_t>(P) * 1024);
+  hs.prompt_normed.resize(static_cast<size_t>(P) * 1024);
+  std::vector<float>& prompt_normed = hs.prompt_normed;
   for (int t = 0; t < P; ++t) {
     layernorm_row(hidden + static_cast<size_t>(t) * 1024, 1024, 1e-5f,
                   prompt_normed.data() + static_cast<size_t>(t) * 1024);
   }
-  std::vector<float> pq(static_cast<size_t>(P) * 256);
+  hs.pq.resize(static_cast<size_t>(P) * 256);
+  std::vector<float>& pq = hs.pq;
   cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, P, 256, 1024, 1.0f, prompt_normed.data(), 1024,
               heads.prompt_w, 1024, 0.0f, pq.data(), 256);
   for (int t = 0; t < P; ++t) {
@@ -1876,10 +1948,12 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
   }
   const int Q = P + 1;
   const auto th6 = now();
-  std::vector<float> queries(static_cast<size_t>(Q) * 256);
+  hs.queries.resize(static_cast<size_t>(Q) * 256);
+  std::vector<float>& queries = hs.queries;
   std::memcpy(queries.data(), query.data(), 256 * sizeof(float));
   std::memcpy(queries.data() + 256, pq.data(), static_cast<size_t>(P) * 256 * sizeof(float));
-  std::vector<float> scores(static_cast<size_t>(Q) * N);
+  hs.scores.resize(static_cast<size_t>(Q) * N);
+  std::vector<float>& scores = hs.scores;
   cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, Q, N, 256, 1.0f, queries.data(), 256, key_out.data(), 256,
               0.0f, scores.data(), N);
   const float score_scale = 1.0f / std::sqrt(256.0f);
@@ -1887,7 +1961,8 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
 
   const auto th7 = now();
   // heatmap = logsumexp over queries dim.
-  std::vector<float> heat(N);
+  hs.heat.resize(N);
+  std::vector<float>& heat = hs.heat;
   for (int k = 0; k < N; ++k) {
     float mx = -INFINITY;
     for (int q = 0; q < Q; ++q) mx = std::max(mx, scores[static_cast<size_t>(q) * N + k]);
@@ -1898,7 +1973,8 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
 
   const auto th8 = now();
   // Global-first pointer decode.
-  std::vector<int> is_crop(N);
+  hs.is_crop.resize(N);
+  std::vector<int>& is_crop = hs.is_crop;
   for (int k = 0; k < N; ++k) is_crop[k] = (in.segment[img_tokens[k]] == 2) ? 1 : 0;
 
   int best_full = -1;
@@ -1939,7 +2015,8 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     high_y = std::max(high_y, py + ky * 0.5f);
   }
   const bool covered = has_crop && (cx >= low_x) && (cx < high_x) && (cy >= low_y) && (cy < high_y);
-  std::vector<int> nearby(N, 0);
+  hs.nearby.assign(N, 0);
+  std::vector<int>& nearby = hs.nearby;
   bool nearby_any = false;
   for (int k = 0; k < N; ++k) {
     if (!is_crop[k]) continue;
@@ -1949,7 +2026,8 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
     nearby[k] = nb ? 1 : 0;
     nearby_any = nearby_any || nb;
   }
-  std::vector<int> mask(N, 0);
+  hs.mask.assign(N, 0);
+  std::vector<int>& mask = hs.mask;
   if (covered && nearby_any) {
     for (int k = 0; k < N; ++k) mask[k] = nearby[k];
   } else {
@@ -1964,7 +2042,8 @@ bool Impl::run_heads_impl(const TextInputs& in, const float* hidden, StepResult&
   float bx, by, bsx, bsy;
   pos_of(best, bx, by);
   size_of(best, bsx, bsy);
-  std::vector<int> cand(N, 0);
+  hs.cand.assign(N, 0);
+  std::vector<int>& cand = hs.cand;
   int first_cand = -1;
   for (int k = 0; k < N; ++k) {
     if (!mask[k]) continue;
@@ -2065,6 +2144,36 @@ bool TextEngine::run(const TextInputs& in, StepResult& res, std::string* err) {
   // 4.6 MB GPU->CPU copy per step; run_heads_impl only needs the last 4 rows
   // plus the image/prompt rows).
   return impl_->inner.run_backbone_impl(in, nullptr, &res, err);
+}
+
+bool TextEngine::encode_backbone_into(void* cb, const TextInputs& in,
+                                      const void* frame_tokens_dev, int frame_tokens_n,
+                                      const void* fovea_tokens_dev, int fovea_tokens_n,
+                                      void* embed_pso, std::string* err) {
+  if (!impl_ || !cb) {
+    if (err) *err = "TextEngine::encode_backbone_into: engine not initialized or null cb";
+    return false;
+  }
+  id<MTLCommandBuffer> cmd_buffer = (__bridge id<MTLCommandBuffer>)cb;
+  return impl_->inner.run_backbone_impl(in, nullptr, nullptr, err, cmd_buffer, embed_pso,
+                                        frame_tokens_dev, frame_tokens_n, fovea_tokens_dev,
+                                        fovea_tokens_n);
+}
+
+bool TextEngine::run_heads_after_backbone(const TextInputs& in, StepResult& res,
+                                          std::string* err) {
+  if (!impl_ || !impl_->inner.scratch.hidden_f32) {
+    if (err) *err = "TextEngine::run_heads_after_backbone: no backbone scratch";
+    return false;
+  }
+  const int need_cap = (in.seq_len + 127) & ~127;
+  if (impl_->inner.scratch.cap < need_cap) {
+    if (err) *err = "TextEngine::run_heads_after_backbone: backbone scratch too small";
+    return false;
+  }
+  const float* hidden =
+      static_cast<const float*>(impl_->inner.scratch.hidden_f32.contents);
+  return impl_->inner.run_heads_impl(in, hidden, res, err);
 }
 
 // Test-only helper: run only the input embedding gather (for comparing embeds.npy).

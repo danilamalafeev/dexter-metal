@@ -336,6 +336,11 @@ struct VisionEngine::Impl {
   id<MTLBuffer> merger_in_buf = nil; // [kMaxMP, 3072]
   id<MTLBuffer> merger_h_buf = nil;  // [kMaxMP, 3072]
   id<MTLBuffer> tokens_buf = nil;    // [kMaxMP, 1024]
+  // Single-CB pair support (Phase 3 Track 3): second patch-input and
+  // token-output pair so frame + fovea can be encoded into one command buffer
+  // without overwriting each other's inputs/outputs.
+  id<MTLBuffer> patches_buf2 = nil;  // [kMaxNP, 1536]
+  id<MTLBuffer> tokens_buf2 = nil;   // [kMaxMP, 1024]
 
   // INT8 activation buffers + per-row f32 scales.
   id<MTLBuffer> patches_i8_buf = nil;    // [kMaxNP, 1536]
@@ -885,9 +890,11 @@ struct VisionEngine::Impl {
     merger_in_buf = make_private(size_t(kMaxMP) * kMlpHidden * 2);
     merger_h_buf = make_private(size_t(kMaxMP) * kMlpHidden * 2);
     tokens_buf = make_shared(size_t(kMaxMP) * kOutHidden * 2);  // CPU output read
+    patches_buf2 = make_shared(size_t(kMaxNP) * 1536 * 2);
+    tokens_buf2 = make_shared(size_t(kMaxMP) * kOutHidden * 2);
     if (!patches_buf || !x_buf || !nrm_buf || !qkv_buf || !q_buf || !k_buf || !v_buf ||
         !attn_buf || !proj_buf || !mlp_h_buf || !mlp_out_buf || !merger_in_buf ||
-        !merger_h_buf || !tokens_buf) {
+        !merger_h_buf || !tokens_buf || !patches_buf2 || !tokens_buf2) {
       if (err) *err = "activation buffer allocation failed";
       return false;
     }
@@ -924,7 +931,8 @@ struct VisionEngine::Impl {
   }
 
   bool encode(const uint16_t* patches, int gh, int gw, std::vector<float>& out,
-              std::string* err) {
+              std::string* err, id<MTLCommandBuffer> ext_cb = nil, int slot = 0,
+              bool wait = true) {
     if (gh <= 0 || gw <= 0 || (gh & 1) || (gw & 1)) {
       if (err) *err = "invalid patch grid";
       return false;
@@ -947,9 +955,13 @@ struct VisionEngine::Impl {
     }
     const GridTables& gt = it->second;
 
-    std::memcpy(patches_buf.contents, patches, size_t(N) * 1536 * sizeof(uint16_t));
+    // Additive single-CB plumbing: slot 0 keeps the original buffers; slot 1
+    // uses the secondary patch-input/token-output pair.
+    id<MTLBuffer> patches_slot = (slot != 0 && patches_buf2) ? patches_buf2 : patches_buf;
+    id<MTLBuffer> tokens_slot = (slot != 0 && tokens_buf2) ? tokens_buf2 : tokens_buf;
+    std::memcpy(patches_slot.contents, patches, size_t(N) * 1536 * sizeof(uint16_t));
 
-    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLCommandBuffer> cb = ext_cb ? ext_cb : [queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     auto bind_gemm = [&](id<MTLBuffer> A, id<MTLBuffer> B, id<MTLBuffer> bias,
@@ -1199,11 +1211,11 @@ struct VisionEngine::Impl {
 
     // 1) patch_embed: [N,1536] * [768,1536]^T + bias + interpolated pos embed.
     if (i8_enabled_ && i8_patch_) {
-      bind_quant(patches_buf, patches_i8_buf, patches_scale_buf, uint32_t(N), 1536);
+      bind_quant(patches_slot, patches_i8_buf, patches_scale_buf, uint32_t(N), 1536);
       bind_gemm_i8(patches_i8_buf, patch_i8, patches_scale_buf, patch_b, gt.pos, x_buf,
                    uint32_t(N), kHidden, 1536, kFlagBias | kFlagPos);
     } else {
-      bind_gemm(patches_buf, patch_w, patch_b, gt.pos, x_buf, uint32_t(N), kHidden, 1536,
+      bind_gemm(patches_slot, patch_w, patch_b, gt.pos, x_buf, uint32_t(N), kHidden, 1536,
                 kFlagBias | kFlagPos);
     }
     const float scale_log2e = 0.125f * 1.4426950408889634f;  // scale=1/8
@@ -1339,7 +1351,7 @@ struct VisionEngine::Impl {
                    kFlagBias | kFlagGeluErf);
       bind_quant(merger_h_buf, merger_h_i8_buf, merger_h_scale_buf, uint32_t(M), kMlpHidden);
       bind_gemm_i8(merger_h_i8_buf, merger_fc2_i8, merger_h_scale_buf, merger_fc2_b, nil,
-                   tokens_buf, uint32_t(M), kOutHidden, kMlpHidden, kFlagBias);
+                   tokens_slot, uint32_t(M), kOutHidden, kMlpHidden, kFlagBias);
     } else {
       if (pending_mlp_res) {
         bind_residual(x_buf, mlp_out_buf, x_buf, uint32_t(N));
@@ -1348,11 +1360,14 @@ struct VisionEngine::Impl {
       bind_ln(true, x_buf, merger_norm_w, merger_norm_b, merger_in_buf, uint32_t(N));
       bind_gemm(merger_in_buf, merger_fc1_w, merger_fc1_b, nil, merger_h_buf, uint32_t(M),
                 kMlpHidden, kMlpHidden, kFlagBias | kFlagGeluErf);
-      bind_gemm(merger_h_buf, merger_fc2_w, merger_fc2_b, nil, tokens_buf, uint32_t(M),
+      bind_gemm(merger_h_buf, merger_fc2_w, merger_fc2_b, nil, tokens_slot, uint32_t(M),
                 kOutHidden, kMlpHidden, kFlagBias);
     }
 
     [enc endEncoding];
+    // External command buffer mode: caller commits/waits and reads the token
+    // buffer (fp16) directly; skip commit/wait/CPU conversion/debug dump.
+    if (!wait || ext_cb) return true;
     [cb commit];
     [cb waitUntilCompleted];
     if (cb.status != MTLCommandBufferStatusCompleted) {
@@ -1363,7 +1378,7 @@ struct VisionEngine::Impl {
     }
 
     out.resize(size_t(M) * kOutHidden);
-    const _Float16* tok = static_cast<const _Float16*>(tokens_buf.contents);
+    const _Float16* tok = static_cast<const _Float16*>(tokens_slot.contents);
     const size_t nout = out.size();
     float* dst = out.data();
     for (size_t i = 0; i < nout; ++i) dst[i] = static_cast<float>(tok[i]);
@@ -1448,6 +1463,31 @@ bool VisionEngine::encode(const uint16_t* patches, int gh, int gw, std::vector<f
     return false;
   }
   return impl_->encode(patches, gh, gw, out, err);
+}
+
+bool VisionEngine::encode_into(void* cb, int slot, const uint16_t* patches, int gh, int gw,
+                               std::string* err) {
+  if (!impl_) {
+    if (err) *err = "VisionEngine not initialized";
+    return false;
+  }
+  if (!cb) {
+    if (err) *err = "VisionEngine::encode_into: null command buffer";
+    return false;
+  }
+  if (slot < 0 || slot > 1) {
+    if (err) *err = "VisionEngine::encode_into: bad slot";
+    return false;
+  }
+  id<MTLCommandBuffer> cmd_buffer = (__bridge id<MTLCommandBuffer>)cb;
+  std::vector<float> unused;
+  return impl_->encode(patches, gh, gw, unused, err, cmd_buffer, slot, false);
+}
+
+const void* VisionEngine::tokens_buffer(int slot) const {
+  if (!impl_ || !impl_->tokens_buf) return nullptr;
+  id<MTLBuffer> b = (slot != 0 && impl_->tokens_buf2) ? impl_->tokens_buf2 : impl_->tokens_buf;
+  return (__bridge const void*)b;
 }
 
 }  // namespace dexter

@@ -47,6 +47,23 @@ class TextEngine {
   // Convenience: backbone + heads.
   bool run(const TextInputs& in, StepResult& res, std::string* err);
 
+  // Phase 3 Track 3 additive single-command-buffer plumbing.
+  // Record embed + 24 backbone layers into caller-owned command buffer `cb`
+  // (opaque id<MTLCommandBuffer>) without committing/waiting. When
+  // frame_tokens_dev / fovea_tokens_dev are non-null (opaque id<MTLBuffer>
+  // holding fp16 tokens [M,1024] with matching counts) and embed_pso is the
+  // half-input embed pipeline, the vision token buffers are consumed directly
+  // on the GPU (no CPU fp32 conversion or re-upload).
+  bool encode_backbone_into(void* cb, const TextInputs& in,
+                            const void* frame_tokens_dev, int frame_tokens_n,
+                            const void* fovea_tokens_dev, int fovea_tokens_n,
+                            void* embed_pso, std::string* err);
+
+  // Run the FP32 CPU heads on the final hidden buffer produced by the last
+  // encode_backbone_into / run_backbone call (valid after the command buffer
+  // has completed).
+  bool run_heads_after_backbone(const TextInputs& in, StepResult& res, std::string* err);
+
  private:
   struct Impl;
   Impl* impl_ = nullptr;
