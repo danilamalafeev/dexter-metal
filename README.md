@@ -7,6 +7,7 @@ Standalone zero-dependency C++20 + Metal 4.1 inference server for [`SteelmanLabs
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-555555?style=flat-square)
 ![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-zero-2ea44f?style=flat-square)
 ![Drop-in open-skydive](https://img.shields.io/badge/open--skydive-drop--in%20v106-1f6feb?style=flat-square)
+![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)
 
 - **`72.55 ms` sustained p50 (`2.05×` faster than MLX)** / **`81.25 ms` paced 30 Hz client A/B (`1.83×`)**
 - **`1368 MB` peak RSS** (`−555 MB` / `−29%` vs official MLX `1922.5 MB`)
