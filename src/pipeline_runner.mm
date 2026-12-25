@@ -169,21 +169,15 @@ bool run_single_cb_step(VisionEngine& vision, TextEngine& text, const Preprocess
   const int frame_n = (pre.frame_gh / 2) * (pre.frame_gw / 2);
   const int fovea_n = (pre.fovea_gh / 2) * (pre.fovea_gw / 2);
 
-  // 1) vision frame + fovea (slots 0/1) and 2) text backbone, all in ONE CB.
-  if (!vision.encode_into((__bridge void*)cb, 0, pre.frame_patches.data(), pre.frame_gh,
-                          pre.frame_gw, err))
+  // 1) packed ViT frame+fovea pair and 2) text backbone, all in ONE CB.
+  if (!vision.encode_pair_into((__bridge void*)cb,
+                               pre.frame_patches.data(), pre.frame_gh, pre.frame_gw,
+                               pre.fovea_patches.data(), pre.fovea_gh, pre.fovea_gw, err))
     return false;
-  const void* frame_tokens_dev = vision.tokens_buffer(0);
-  if (!frame_tokens_dev) {
-    if (err) *err = "vision frame token buffer missing";
-    return false;
-  }
-  if (!vision.encode_into((__bridge void*)cb, 1, pre.fovea_patches.data(), pre.fovea_gh,
-                          pre.fovea_gw, err))
-    return false;
-  const void* fovea_tokens_dev = vision.tokens_buffer(1);
-  if (!fovea_tokens_dev) {
-    if (err) *err = "vision fovea token buffer missing";
+  const void* frame_tokens_dev = vision.pair_tokens_buffer();
+  const void* fovea_tokens_dev = vision.pair_fovea_tokens_buffer();
+  if (!frame_tokens_dev || !fovea_tokens_dev) {
+    if (err) *err = "vision pair token buffers missing";
     return false;
   }
   // ti.vit_frame_tokens / vit_fovea_tokens are intentionally ignored when the
