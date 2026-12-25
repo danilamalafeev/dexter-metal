@@ -551,6 +551,7 @@ struct Impl {
   id<MTLComputePipelineState> pso_l2 = nil;
   id<MTLComputePipelineState> pso_delta = nil;
   id<MTLComputePipelineState> pso_delta_fast = nil;
+  id<MTLComputePipelineState> pso_delta_fast_h = nil;
   id<MTLComputePipelineState> pso_gated_norm = nil;
   id<MTLComputePipelineState> pso_attn_prep = nil;
   id<MTLComputePipelineState> pso_gate_sig = nil;
@@ -563,6 +564,9 @@ struct Impl {
   id<MTLComputePipelineState> pso_fwht_q = nil;
   id<MTLComputePipelineState> pso_rmsnorm_add_fwht_q = nil;
   id<MTLComputePipelineState> pso_swiglu_fwht_q = nil;
+  id<MTLComputePipelineState> pso_gated_norm_fwht_q = nil;
+  id<MTLComputePipelineState> pso_attn_gate_sig_mul = nil;
+  id<MTLComputePipelineState> pso_attn_gate_fwht_q = nil;
 
   // Diagnostics (env DEXTER_DEBUG_LAYERS=1): dumps residual per layer and
   // prints activation outlier stats; no effect on the default path.
@@ -676,7 +680,7 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
 
   if (!(pso_gemm64 = make_pso("gemm_f16_bm64", err))) return false;
   if (!(pso_gemm128 = make_pso("gemm_f16_bm128", err))) return false;
-  if (!(pso_gemm_i8 = make_pso("gemm_w8a8_bm64", err))) return false;
+  if (!(pso_gemm_i8 = make_pso("gemm_w8a8_bm32", err))) return false;
   if (!(pso_rmsnorm_q = make_pso("rmsnorm_centred_f16_q", err))) return false;
   if (!(pso_gated_norm_q = make_pso("gated_norm_q", err))) return false;
   if (!(pso_gate_mul_q = make_pso("attn_gate_mul_q", err))) return false;
@@ -695,6 +699,7 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
   if (!(pso_l2 = make_pso("gdn_qk_l2", err))) return false;
   if (!(pso_delta = make_pso("gdn_delta", err))) return false;
   if (!(pso_delta_fast = make_pso("gdn_delta_fast", err))) return false;
+  if (!(pso_delta_fast_h = make_pso("gdn_delta_fast_h", err))) return false;
   if (!(pso_gated_norm = make_pso("gated_norm", err))) return false;
   if (!(pso_attn_prep = make_pso("attn_prep", err))) return false;
   if (!(pso_gate_sig = make_pso("attn_gate_sig", err))) return false;
@@ -707,6 +712,9 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
   if (!(pso_fwht_q = make_pso("fwht_quant_256", err))) return false;
   if (!(pso_rmsnorm_add_fwht_q = make_pso("rmsnorm_centred_add_fwht_q_1024", err))) return false;
   if (!(pso_swiglu_fwht_q = make_pso("swiglu_fwht_q_3584", err))) return false;
+  if (!(pso_gated_norm_fwht_q = make_pso("gated_norm_fwht_q", err))) return false;
+  if (!(pso_attn_gate_sig_mul = make_pso("attn_gate_sig_mul", err))) return false;
+  if (!(pso_attn_gate_fwht_q = make_pso("attn_gate_fwht_q", err))) return false;
   {
     const char* d = std::getenv("DEXTER_DEBUG_LAYERS");
     if (d && *d) {
@@ -1047,6 +1055,9 @@ void Impl::enc_i8_gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A_q, id<M
   struct I8GemmParams {
     int M, N, K;
   } gp{M, N, K};
+  // BM=32/BN=128 tile (halves per-thread accumulator registers vs 64x128,
+  // ~1.1 ms faster language backbone at bit-identical int32 results).
+  const int BM = 32, BN = 128;
   [enc setComputePipelineState:pso_gemm_i8];
   [enc setBuffer:A_q offset:0 atIndex:0];
   [enc setBuffer:W_q offset:0 atIndex:1];
@@ -1054,7 +1065,7 @@ void Impl::enc_i8_gemm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> A_q, id<M
   [enc setBuffer:x_scale offset:0 atIndex:3];
   [enc setBuffer:C offset:0 atIndex:4];
   [enc setBytes:&gp length:sizeof(gp) atIndex:5];
-  [enc dispatchThreadgroups:MTLSizeMake((N + 127) / 128, (M + 63) / 64, 1)
+  [enc dispatchThreadgroups:MTLSizeMake((N + BN - 1) / BN, (M + BM - 1) / BM, 1)
       threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
@@ -1450,6 +1461,9 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
         if (need_in_q) {
           if (int8_enabled && i > 0 && !debug_layers)
             enc_rmsnorm_add_q(T, s.mlp_out, L.in_norm, 1);
+          else if (int8_rotation_b == 256 && !debug_layers)
+            enc_rmsnorm(enc, s.x, L.in_norm, s.h_norm, T, kHidden, kHidden, kHidden, 0, 0,
+                        1e-6f, false);
           else
             enc_rmsnorm_q(s.x, L.in_norm, s.h_norm, s.h_norm_q, s.x_scale_norm, T, 1);
         } else
@@ -1510,10 +1524,12 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
           [enc dispatchThreadgroups:MTLSizeMake(T, 32, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
       }
+      const bool fused_gated_fwht =
+          int8_rotation_b == 256 && L.i8_out_w.enabled && !debug_layers;
       {
         struct GdnDeltaParams { int T; } dp{T};
         if (int8_enabled) {
-          [enc setComputePipelineState:pso_delta_fast];
+          [enc setComputePipelineState:(fused_gated_fwht ? pso_delta_fast_h : pso_delta_fast)];
           [enc setBuffer:s.conv_qk offset:0 atIndex:0];
           [enc setBuffer:s.qk_scale offset:0 atIndex:1];
           [enc setBuffer:s.conv_v offset:0 atIndex:2];
@@ -1521,7 +1537,8 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
           [enc setBuffer:s.beta offset:0 atIndex:4];
           [enc setBuffer:s.gdn_y offset:0 atIndex:5];
           [enc setBytes:&dp length:sizeof(dp) atIndex:6];
-          [enc dispatchThreadgroups:MTLSizeMake(8, 16, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+          [enc dispatchThreadgroups:MTLSizeMake(8, 16, 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         } else {
           [enc setComputePipelineState:pso_delta];
           [enc setBuffer:s.qf offset:0 atIndex:0];
@@ -1536,7 +1553,18 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
       }
       {
         struct GdnDeltaParams { int T; } gp{T};
-        if (L.i8_out_w.enabled) {
+        if (fused_gated_fwht) {
+          struct GatedNormParams { int T; int write_out; } gnp{T, 0};
+          [enc setComputePipelineState:pso_gated_norm_fwht_q];
+          [enc setBuffer:s.gdn_y offset:0 atIndex:0];
+          [enc setBuffer:s.z offset:0 atIndex:1];
+          [enc setBuffer:L.gdn_norm offset:0 atIndex:2];
+          [enc setBuffer:s.gated_q offset:0 atIndex:3];
+          [enc setBuffer:s.x_scale_gated offset:0 atIndex:4];
+          [enc setBytes:&gnp length:sizeof(gnp) atIndex:5];
+          [enc setBuffer:s.gated offset:0 atIndex:6];
+          [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (L.i8_out_w.enabled) {
           struct GatedNormParams { int T; int write_out; } gnp{
               T, (debug_layers || int8_rotation_b == 256) ? 1 : 0};
           [enc setComputePipelineState:pso_gated_norm_q];
@@ -1560,7 +1588,7 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
       }
       enc_dbg_stats(i, 1, s.gated, 2048);
       enc_dbg_act(i, 1, s.gated);
-      if (int8_rotation_b == 256 && L.i8_out_w.enabled)
+      if (!fused_gated_fwht && int8_rotation_b == 256 && L.i8_out_w.enabled)
         enc_fwht_q(s.gated, s.gated_q, s.x_scale_gated, 2048);
       enc_gemm_auto(enc, s.gated, s.gated_q, s.x_scale_gated, L.out_w, L.i8_out_w, s.attn_out, T,
                     kHidden, 2048);
@@ -1579,6 +1607,9 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
         if (need_in_q) {
           if (int8_enabled && i > 0 && !debug_layers)
             enc_rmsnorm_add_q(T, s.mlp_out, L.in_norm, wf);
+          else if (int8_rotation_b == 256 && !debug_layers)
+            enc_rmsnorm(enc, s.x, L.in_norm, s.h_norm, T, kHidden, kHidden, kHidden, 0, 0,
+                        1e-6f, false);
           else
             enc_rmsnorm_q(s.x, L.in_norm, s.h_norm, s.h_norm_q, s.x_scale_norm, T, wf);
         } else
@@ -1608,7 +1639,11 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
         [enc setBytes:&ap length:sizeof(ap) atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(T, 10, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
       }
-      {
+      const bool use_flash_gate = int8_enabled && !L.i8_o_w.enabled;
+      const bool attn_fuse_gate_fwht =
+          int8_rotation_b == 256 && L.i8_o_w.enabled && !debug_layers;
+      const bool attn_fuse_gate_sig = !L.i8_o_w.enabled && !use_flash_gate;
+      if (!use_flash_gate && !attn_fuse_gate_fwht && !attn_fuse_gate_sig) {
         struct GateParams { int T; } gp{T};
         [enc setComputePipelineState:pso_gate_sig];
         [enc setBuffer:s.qg offset:0 atIndex:0];
@@ -1617,14 +1652,16 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
         [enc dispatchThreadgroups:MTLSizeMake(8, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       }
       {
-        struct FlashParams { int T; float scale; } fp{T, 1.0f / 16.0f};
+        struct FlashParams { int T; float scale; int apply_gate; } fp{
+            T, 1.0f / 16.0f, use_flash_gate ? 1 : 0};
         if (int8_enabled) {
           [enc setComputePipelineState:pso_flash_mpp];
           [enc setBuffer:s.qn offset:0 atIndex:0];
           [enc setBuffer:s.kn offset:0 atIndex:1];
           [enc setBuffer:s.vproj offset:0 atIndex:2];
-          [enc setBuffer:s.attn_o offset:0 atIndex:3];
+          [enc setBuffer:(use_flash_gate ? s.gated : s.attn_o) offset:0 atIndex:3];
           [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+          [enc setBuffer:s.qg offset:0 atIndex:5];
           [enc dispatchThreadgroups:MTLSizeMake((T + 31) / 32, kAttnHeads, 1)
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
@@ -1638,9 +1675,25 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
       }
-      {
+      if (!use_flash_gate) {
         struct GateParams { int T; } gp{T};
-        if (L.i8_o_w.enabled) {
+        if (attn_fuse_gate_fwht) {
+          [enc setComputePipelineState:pso_attn_gate_fwht_q];
+          [enc setBuffer:s.qg offset:0 atIndex:0];
+          [enc setBuffer:s.attn_o offset:0 atIndex:1];
+          [enc setBuffer:s.gated_q offset:0 atIndex:2];
+          [enc setBuffer:s.x_scale_gated offset:0 atIndex:3];
+          [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+          [enc setBuffer:s.gated offset:0 atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (attn_fuse_gate_sig) {
+          [enc setComputePipelineState:pso_attn_gate_sig_mul];
+          [enc setBuffer:s.qg offset:0 atIndex:0];
+          [enc setBuffer:s.attn_o offset:0 atIndex:1];
+          [enc setBuffer:s.gated offset:0 atIndex:2];
+          [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(8, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (L.i8_o_w.enabled) {
           struct GateMulParams { int T; int write_out; } gmp{
               T, (debug_layers || int8_rotation_b == 256) ? 1 : 0};
           [enc setComputePipelineState:pso_gate_mul_q];
@@ -1662,7 +1715,8 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
       }
       enc_dbg_stats(i, 1, s.gated, 2048);
       enc_dbg_act(i, 1, s.gated);
-      if (int8_rotation_b == 256 && L.i8_o_w.enabled)
+      if (!use_flash_gate && !attn_fuse_gate_fwht && int8_rotation_b == 256 &&
+          L.i8_o_w.enabled)
         enc_fwht_q(s.gated, s.gated_q, s.x_scale_gated, 2048);
       enc_gemm_auto(enc, s.gated, s.gated_q, s.x_scale_gated, L.o_w, L.i8_o_w, s.attn_out, T,
                     kHidden, 2048);

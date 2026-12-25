@@ -83,17 +83,16 @@ kernel void gemm_f16_bm128(
 // W8A8 INT8 GEMM via MetalPerformancePrimitives matmul2d:
 //   C[M,N] = A_q[M,K] * B_q[N,K]^T (int8 x int8 -> int32 exact),
 //   epilogue C = half(acc * x_scale[row] * w_scale[col]).
-// BM=64, BN=128, BK=dynamic_extent. K must be a multiple of 128 and N a
+// BM=32, BN=128, BK=dynamic_extent. K must be a multiple of 128 and N a
 // multiple of 128 (true for all backbone linears). M may be arbitrary; buffers
-// are padded to 64 rows and MPP bounds-checks against the real M extent.
-// ---------------------------------------------------------------------------
+// are padded to >=32 rows and MPP bounds-checks against the real M extent.
 struct I8GemmParams {
     int M;
     int N;
     int K;
 };
 
-kernel void gemm_w8a8_bm64(
+kernel void gemm_w8a8_bm32(
     device int8_t* A [[buffer(0)]],
     device int8_t* B [[buffer(1)]],
     device const float* w_scale [[buffer(2)]],
@@ -102,32 +101,27 @@ kernel void gemm_w8a8_bm64(
     constant I8GemmParams& p [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
-    const int m0 = int(tgid.y) * 64;
+    const int m0 = int(tgid.y) * 32;
     const int n0 = int(tgid.x) * 128;
     if (m0 >= p.M || n0 >= p.N) return;
-
     auto tA = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
         A, dextents<int32_t, 2>(p.K, p.M));
     auto tB = tensor<device int8_t, dextents<int32_t, 2>, tensor_inline>(
         B, dextents<int32_t, 2>(p.K, p.N));
     auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
         Y, dextents<int32_t, 2>(p.N, p.M));
-
     constexpr auto desc = matmul2d_descriptor(
-        64, 128, static_cast<int>(dynamic_extent), false, true, false,
+        32, 128, static_cast<int>(dynamic_extent), false, true, false,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroups<4>> op;
-
     auto mA = tA.slice(0, m0);
     auto mB = tB.slice(0, n0);
     auto mY = tY.slice(n0, m0);
-
     auto acc = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), int32_t>();
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < acc.get_capacity(); ++i)
         if (acc.is_valid_element(i)) acc[i] = 0;
     op.run(mA, mB, acc);
-
     auto out_h = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), half>();
     device const float* sw = w_scale + n0;
     device const float* sx = x_scale + m0;
@@ -657,12 +651,25 @@ kernel void gdn_gates4(
     device const half* x2 = x + (size_t)t2 * 1024u;
     device const half* x3 = x + (size_t)t3 * 1024u;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int k = 0; k < 1024; ++k) {
-        const float wv = float(wr[k]);
-        a0 += float(x0[k]) * wv;
-        a1 += float(x1[k]) * wv;
-        a2 += float(x2[k]) * wv;
-        a3 += float(x3[k]) * wv;
+    #pragma unroll 4
+    for (int k = 0; k < 1024; k += 4) {
+        const half4 w4 = *reinterpret_cast<device const half4*>(wr + k);
+        const half4 p0 = *reinterpret_cast<device const half4*>(x0 + k);
+        const half4 p1 = *reinterpret_cast<device const half4*>(x1 + k);
+        const half4 p2 = *reinterpret_cast<device const half4*>(x2 + k);
+        const half4 p3 = *reinterpret_cast<device const half4*>(x3 + k);
+        const float w0v = float(w4.x);
+        const float w1v = float(w4.y);
+        const float w2v = float(w4.z);
+        const float w3v = float(w4.w);
+        a0 += float(p0.x) * w0v; a1 += float(p1.x) * w0v;
+        a2 += float(p2.x) * w0v; a3 += float(p3.x) * w0v;
+        a0 += float(p0.y) * w1v; a1 += float(p1.y) * w1v;
+        a2 += float(p2.y) * w1v; a3 += float(p3.y) * w1v;
+        a0 += float(p0.z) * w2v; a1 += float(p1.z) * w2v;
+        a2 += float(p2.z) * w2v; a3 += float(p3.z) * w2v;
+        a0 += float(p0.w) * w3v; a1 += float(p1.w) * w3v;
+        a2 += float(p2.w) * w3v; a3 += float(p3.w) * w3v;
     }
     float av[4] = {a0, a1, a2, a3};
     for (int u = 0; u < 4; ++u) {
@@ -938,6 +945,115 @@ kernel void gdn_delta_fast(
     }
 }
 
+kernel void gdn_delta_fast_h(
+    device const half* conv_qk [[buffer(0)]],
+    device const float* qk_scale [[buffer(1)]],
+    device const half* v [[buffer(2)]],
+    device const float* decay [[buffer(3)]],
+    device const float* beta [[buffer(4)]],
+    device half* y [[buffer(5)]],
+    constant GdnDeltaParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float sh_k[2][128];
+    threadgroup float sh_q[2][128];
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5;
+    const uint row_in_warp = lane >> 2;
+    const uint sub = lane & 3u;
+    const int hv = int(tgid.y);
+    const int dv = int(tgid.x) * 16 + int(warp) * 8 + int(row_in_warp);
+    const int doff = int(sub) * 32;
+    const int qch = hv * 128;
+    const int kch = 2048 + hv * 128;
+    float4 state[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) state[i] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (tid < 64u) {
+        const float invq = qk_scale[(size_t)hv * 2u + 0u];
+        const float invk = qk_scale[(size_t)hv * 2u + 1u];
+        #pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int idx = int(tid) + u * 64;
+            const float qh = float(conv_qk[(size_t)qch + (size_t)idx]);
+            const float kh = float(conv_qk[(size_t)kch + (size_t)idx]);
+            sh_q[0][idx] = (qh * invq) * 0.088388347648318442f;
+            sh_k[0][idx] = kh * invk;
+        }
+    }
+    float gate = decay[(size_t)hv];
+    float beta_t = beta[(size_t)hv];
+    float vcur = float(v[(size_t)hv * 128u + (size_t)dv]);
+    for (int t = 0; t < p.T; ++t) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const size_t base = ((size_t)t * 16u + (size_t)hv) * 128u;
+        const bool has_next = (t + 1 < p.T);
+        float ngate = gate, nbeta = beta_t, nv = vcur;
+        float qh0 = 0.0f, kh0 = 0.0f, qh1 = 0.0f, kh1 = 0.0f, invq = 0.0f, invk = 0.0f;
+        if (has_next) {
+            ngate = decay[((size_t)t + 1u) * 16u + (size_t)hv];
+            nbeta = beta[((size_t)t + 1u) * 16u + (size_t)hv];
+            nv = float(v[base + 16u * 128u + (size_t)dv]);
+            if (tid < 64u) {
+                const size_t off = ((size_t)t + 1u) * 4096u;
+                qh0 = float(conv_qk[off + (size_t)qch + (size_t)tid]);
+                kh0 = float(conv_qk[off + (size_t)kch + (size_t)tid]);
+                qh1 = float(conv_qk[off + (size_t)qch + (size_t)tid + 64u]);
+                kh1 = float(conv_qk[off + (size_t)kch + (size_t)tid + 64u]);
+                invq = qk_scale[((size_t)t + 1u) * 32u + (size_t)hv * 2u + 0u];
+                invk = qk_scale[((size_t)t + 1u) * 32u + (size_t)hv * 2u + 1u];
+            }
+        }
+        const int slot = t & 1;
+        threadgroup const float4* kp4 =
+            reinterpret_cast<threadgroup const float4*>(&sh_k[slot][doff]);
+        threadgroup const float4* qp4 =
+            reinterpret_cast<threadgroup const float4*>(&sh_q[slot][doff]);
+        float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float4 kv = kp4[j];
+            float4 s = state[j] * gate;
+            state[j] = s;
+            m0 += s.x * kv.x;
+            m1 += s.y * kv.y;
+            m2 += s.z * kv.z;
+            m3 += s.w * kv.w;
+        }
+        float mem = (m0 + m1) + (m2 + m3);
+        mem += simd_shuffle_xor(mem, ushort(1));
+        mem += simd_shuffle_xor(mem, ushort(2));
+        const float delta = (vcur - mem) * beta_t;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < 8; ++j) {
+            const float4 kv = kp4[j];
+            const float4 qv = qp4[j];
+            float4 s = state[j] + kv * delta;
+            state[j] = s;
+            o0 += s.x * qv.x;
+            o1 += s.y * qv.y;
+            o2 += s.z * qv.z;
+            o3 += s.w * qv.w;
+        }
+        float out = (o0 + o1) + (o2 + o3);
+        out += simd_shuffle_xor(out, ushort(1));
+        out += simd_shuffle_xor(out, ushort(2));
+        if (sub == 0u) y[base + (size_t)dv] = half(out);
+        if (tid < 64u && has_next) {
+            const int nslot = (t + 1) & 1;
+            sh_q[nslot][tid] = (qh0 * invq) * 0.088388347648318442f;
+            sh_k[nslot][tid] = kh0 * invk;
+            sh_q[nslot][tid + 64u] = (qh1 * invq) * 0.088388347648318442f;
+            sh_k[nslot][tid + 64u] = kh1 * invk;
+        }
+        gate = ngate;
+        beta_t = nbeta;
+        vcur = nv;
+    }
+}
+
 // GatedNorm: out = half( norm_w * half(rms_norm_none(half(y), 128)) * silu(fp32(z)) )
 // grid (T, 16), 32 lanes per (t, head); dim 128.
 kernel void gated_norm(
@@ -1046,6 +1162,221 @@ kernel void gated_norm_q(
     }
 }
 
+static inline void fwht8_local(float v[8]) {
+    const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
+    const float a4 = v[4], a5 = v[5], a6 = v[6], a7 = v[7];
+    const float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+    const float b4 = a4 + a5, b5 = a4 - a5, b6 = a6 + a7, b7 = a6 - a7;
+    const float c0 = b0 + b2, c2 = b0 - b2, c1 = b1 + b3, c3 = b1 - b3;
+    const float c4 = b4 + b6, c6 = b4 - b6, c5 = b5 + b7, c7 = b5 - b7;
+    v[0] = c0 + c4;
+    v[4] = c0 - c4;
+    v[1] = c1 + c5;
+    v[5] = c1 - c5;
+    v[2] = c2 + c6;
+    v[6] = c2 - c6;
+    v[3] = c3 + c7;
+    v[7] = c3 - c7;
+}
+
+// Fused gated-norm + FWHT(B=256) + per-token int8 quant (replaces
+// gated_norm_q + fwht_quant_256 on the hybrid path). Bit-identical to running
+// gated_norm_q (fp16 out) followed by fwht_quant_256 on that fp16 tensor.
+// One 128-thread threadgroup per token; 2048 half staged in shared memory.
+// ---------------------------------------------------------------------------
+kernel void gated_norm_fwht_q(
+    device const half* y [[buffer(0)]],
+    device const half* z [[buffer(1)]],
+    device const float* norm_w [[buffer(2)]],
+    device int8_t* out_q [[buffer(3)]],
+    device float* x_scale [[buffer(4)]],
+    constant GatedNormParams& p [[buffer(5)]],
+    device half* out [[buffer(6)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (int(t) >= p.T) return;
+    threadgroup half shRow[2048];
+    threadgroup float shm[4];
+    for (int hh = 0; hh < 4; ++hh) {
+        const int h = int(sg) * 4 + hh;
+        const int lbase = h * 128;
+        const int gbase = int(t) * 2048 + lbase;
+        float x[4];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = int(lane) + 32 * i;
+            x[i] = float(y[gbase + d]);
+            ss += x[i] * x[i];
+        }
+        ss = simd_sum(ss);
+        const float r = rsqrt(ss / 128.0f + 1e-6f);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int d = int(lane) + 32 * i;
+            const half normed = half(x[i] * r);
+            const float scaled = norm_w[d] * float(normed);
+            const float zh = float(z[gbase + d]);
+            const float silu = zh / (1.0f + fast::exp(-zh));
+            const half yh = half(scaled * silu);
+            if (p.write_out != 0) out[gbase + d] = yh;
+            shRow[lbase + d] = yh;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // FWHT B=256 + quant matching fwht_quant_256 (K=2048 -> 8 blocks).
+    const uint warp = tid >> 5;
+    float v[2][8];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        const int b = int(warp) + 4 * s;
+        const int base = b * 256 + int(lane) * 8;
+        float tt[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) tt[j] = float(shRow[base + j]);
+        fwht8_local(tt);
+        #pragma unroll
+        for (int stage = 0; stage < 5; ++stage) {
+            const int mask = 1 << stage;
+            const bool hi = (int(lane) & mask) != 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float a = tt[j];
+                const float o = simd_shuffle_xor(a, ushort(mask));
+                tt[j] = hi ? (o - a) : (a + o);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            tt[j] *= 0.0625f;
+            v[s][j] = tt[j];
+            amax = max(amax, fabs(tt[j]));
+        }
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) shm[warp] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float gmax = max(max(shm[0], shm[1]), max(shm[2], shm[3]));
+    const float scale = gmax * (1.0f / 127.0f);
+    const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+    if (tid == 0u) x_scale[t] = scale;
+    device int8_t* qr = out_q + (size_t)t * 2048u;
+    #pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        const int b = int(warp) + 4 * s;
+        const int base = b * 256 + int(lane) * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            qr[base + j] = int8_t(int(clamp(rint(v[s][j] * inv), -127.0f, 127.0f)));
+        }
+    }
+}
+
+struct GateParams {
+    int T;
+};
+
+// Fused attn output gate: computes sigmoid gate from qg's gate half and
+// multiplies attn in one pass (replaces attn_gate_sig + attn_gate_mul).
+kernel void attn_gate_sig_mul(
+    device const half* qg [[buffer(0)]],
+    device const half* attn [[buffer(1)]],
+    device half* out [[buffer(2)]],
+    constant GateParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const int t = int(tgid.y);
+    if (t >= p.T) return;
+    const int j = int(tgid.x) * 256 + int(tid);
+    const int h = j >> 8;
+    const int v = j & 255;
+    const float g = float(qg[(size_t)t * 4096u + (size_t)h * 512u + 256u + (size_t)v]);
+    const half gate = half(1.0f / (1.0f + exp(-g)));
+    const size_t idx = (size_t)t * 2048u + (size_t)j;
+    out[idx] = half(float(attn[idx]) * float(gate));
+}
+
+// Fused attn gate + FWHT(B=256) + int8 quant (for INT8 o_proj), bit-identical
+// to gate_sig + gate_mul_q(fp16 out) + fwht_quant_256. Grid (T), 128 threads.
+kernel void attn_gate_fwht_q(
+    device const half* qg [[buffer(0)]],
+    device const half* attn [[buffer(1)]],
+    device int8_t* out_q [[buffer(2)]],
+    device float* x_scale [[buffer(3)]],
+    constant GateParams& p [[buffer(4)]],
+    device half* out [[buffer(5)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (int(t) >= p.T) return;
+    threadgroup half shRow[2048];
+    threadgroup float shm[4];
+    const uint warp = tid >> 5;
+    const size_t base = (size_t)t * 2048u;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int j = int(tid) + 128 * i;
+        const int h = j >> 8;
+        const int v = j & 255;
+        const float g = float(qg[(size_t)t * 4096u + (size_t)h * 512u + 256u + (size_t)v]);
+        const half gate = half(1.0f / (1.0f + exp(-g)));
+        const half yh = half(float(attn[base + (size_t)j]) * float(gate));
+        shRow[j] = yh;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float v[2][8];
+    float amax = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        const int b = int(warp) + 4 * s;
+        const int bbase = b * 256 + int(lane) * 8;
+        float tt[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) tt[j] = float(shRow[bbase + j]);
+        fwht8_local(tt);
+        #pragma unroll
+        for (int stage = 0; stage < 5; ++stage) {
+            const int mask = 1 << stage;
+            const bool hi = (int(lane) & mask) != 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float a = tt[j];
+                const float o = simd_shuffle_xor(a, ushort(mask));
+                tt[j] = hi ? (o - a) : (a + o);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            tt[j] *= 0.0625f;
+            v[s][j] = tt[j];
+            amax = max(amax, fabs(tt[j]));
+        }
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) shm[warp] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float gmax = max(max(shm[0], shm[1]), max(shm[2], shm[3]));
+    const float scale = gmax * (1.0f / 127.0f);
+    const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+    if (tid == 0u) x_scale[t] = scale;
+    device int8_t* qr = out_q + base;
+    #pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        const int b = int(warp) + 4 * s;
+        const int bbase = b * 256 + int(lane) * 8;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            qr[bbase + j] = int8_t(int(clamp(rint(v[s][j] * inv), -127.0f, 127.0f)));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // FullAttention kernels
 // ---------------------------------------------------------------------------
@@ -1121,9 +1452,6 @@ kernel void attn_prep(
     }
 }
 
-struct GateParams {
-    int T;
-};
 
 // gate_sig = half(sigmoid(gate)) for the output gate [T, 2048].
 kernel void attn_gate_sig(
@@ -1145,6 +1473,7 @@ kernel void attn_gate_sig(
 struct FlashParams {
     int T;
     float scale;
+    int apply_gate;
 };
 
 // Causal GQA flash attention: 8 q heads, 2 kv heads, hd=256, fp16 in/out.
@@ -1221,9 +1550,9 @@ kernel void attn_flash_gqa(
 }
 
 // Causal GQA flash attention using Metal 4.1 MPP tensor-core matmuls:
-//   S[32,64]  = Q[32,256] * K[64,256]^T   (matmul2d half -> float acc)
+//   S[32,128]  = Q[32,256] * K[128,256]^T  (matmul2d half -> float acc)
 //   row-wise online softmax in threadgroup shared memory -> P half
-//   O[32,256] += P[32,64] * V[64,256]     (two 128-wide matmul2d tiles)
+//   O[32,256] += P[32,128] * V[128,256]    (two 128-wide matmul2d tiles)
 // Q/K/V are read directly from the interleaved [T,H,256] layouts with strides.
 // Grid ((T+31)/32, 8), 128 threads (4 simdgroups). Output O is accumulated in
 // float cooperative tensors, normalized by l and stored as half.
@@ -1233,6 +1562,7 @@ kernel void attn_flash_mpp(
     device half* v [[buffer(2)]],
     device half* out [[buffer(3)]],
     constant FlashParams& p [[buffer(4)]],
+    device const half* qg [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]
 ) {
@@ -1242,8 +1572,8 @@ kernel void attn_flash_mpp(
     const int kvh = qh >> 2;
     const int qn = min(32, p.T - q0);
 
-    threadgroup float shS[32 * 64];
-    threadgroup half shP[32 * 64];
+    threadgroup float shS[32 * 128];
+    threadgroup half shP[32 * 128];
     threadgroup float shM[32];
     threadgroup float shL[32];
     threadgroup float shAlpha[32];
@@ -1253,10 +1583,10 @@ kernel void attn_flash_mpp(
         shL[i] = 0.0f;
         shAlpha[i] = 0.0f;
     }
-    for (int i = int(tid); i < 32 * 64; i += 128) shP[i] = half(0.0h);
+    for (int i = int(tid); i < 32 * 128; i += 128) shP[i] = half(0.0h);
 
     constexpr auto desc_qk = matmul2d_descriptor(
-        32, 64, static_cast<int>(dynamic_extent), false, true, false,
+        32, 128, static_cast<int>(dynamic_extent), false, true, false,
         matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
     constexpr auto desc_pv = matmul2d_descriptor(
@@ -1271,11 +1601,11 @@ kernel void attn_flash_mpp(
         k + (size_t)kvh * 256u, dextents<int32_t, 2>(256, p.T),
         metal::array<int32_t, 2>{1, 512});
     auto tP = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(
-        shP, dextents<int32_t, 2>(64, 32));
+        shP, dextents<int32_t, 2>(128, 32));
     // Types for the PV destination cooperative tensors.
     auto mP0 = tP.slice(0, 0);
     auto tVd = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
-        v, dextents<int32_t, 2>(128, 64), metal::array<int32_t, 2>{1, 512});
+        v, dextents<int32_t, 2>(128, 128), metal::array<int32_t, 2>{1, 512});
     auto mVd = tVd.slice(0, 0);
     auto O1 = op_pv.get_destination_cooperative_tensor<decltype(mP0), decltype(mVd), float>();
     auto O2 = op_pv.get_destination_cooperative_tensor<decltype(mP0), decltype(mVd), float>();
@@ -1289,9 +1619,9 @@ kernel void attn_flash_mpp(
 
     auto mAq = tQ.slice(0, q0);
     const int kend = min(p.T - 1, q0 + qn - 1);
-    for (int k0 = 0; k0 <= kend; k0 += 64) {
+    for (int k0 = 0; k0 <= kend; k0 += 128) {
         // Score tile.
-        for (int i = int(tid); i < 32 * 64; i += 128) shS[i] = -INFINITY;
+        for (int i = int(tid); i < 32 * 128; i += 128) shS[i] = -INFINITY;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto mBk = tK.slice(0, k0);
         auto accS = op_qk.get_destination_cooperative_tensor<decltype(mAq), decltype(mBk), float>();
@@ -1308,18 +1638,18 @@ kernel void attn_flash_mpp(
                 const int col = idx[0];
                 float val = accS[i] * p.scale;
                 if (k0 + col > q0 + row) val = -INFINITY;
-                shS[row * 64 + col] = val;
+                shS[row * 128 + col] = val;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Row-wise online softmax: 4 threads per row (16 columns each).
+        // Row-wise online softmax: 4 threads per row (32 columns each).
         const int row = int(tid) >> 2;
         const int sub = int(tid) & 3;
-        const int cbase = row * 64 + sub * 16;
+        const int cbase = row * 128 + sub * 32;
         float bmax = -INFINITY;
         #pragma unroll
-        for (int i = 0; i < 16; ++i) bmax = max(bmax, shS[cbase + i]);
+        for (int i = 0; i < 32; ++i) bmax = max(bmax, shS[cbase + i]);
         bmax = max(bmax, simd_shuffle_xor(bmax, ushort(1)));
         bmax = max(bmax, simd_shuffle_xor(bmax, ushort(2)));
         const float oldm = shM[row];
@@ -1327,7 +1657,7 @@ kernel void attn_flash_mpp(
         const float alpha = exp(oldm - newm);
         float psum = 0.0f;
         #pragma unroll
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < 32; ++i) {
             const float pv = exp(shS[cbase + i] - newm);
             shP[cbase + i] = half(pv);
             psum += pv;
@@ -1355,10 +1685,10 @@ kernel void attn_flash_mpp(
         auto mA_pv = tP.slice(0, 0);
         auto tV0 = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
             v + (size_t)k0 * 512u + (size_t)kvh * 256u,
-            dextents<int32_t, 2>(128, 64), metal::array<int32_t, 2>{1, 512});
+            dextents<int32_t, 2>(128, 128), metal::array<int32_t, 2>{1, 512});
         auto tV1 = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
             v + (size_t)k0 * 512u + (size_t)kvh * 256u + 128u,
-            dextents<int32_t, 2>(128, 64), metal::array<int32_t, 2>{1, 512});
+            dextents<int32_t, 2>(128, 128), metal::array<int32_t, 2>{1, 512});
         auto mB0 = tV0.slice(0, 0);
         auto mB1 = tV1.slice(0, 0);
         op_pv.run(mA_pv, mB0, O1);
@@ -1377,8 +1707,20 @@ kernel void attn_flash_mpp(
                 const float l = shL[row];
                 const float inv = l > 0.0f ? (1.0f / l) : 0.0f;
                 const size_t o = ((size_t)t * 8u + (size_t)qh) * 256u;
-                out[o + (size_t)col] = half(O1[i] * inv);
-                out[o + (size_t)(col + 128)] = half(O2[i] * inv);
+                const half a0 = half(O1[i] * inv);
+                const half a1 = half(O2[i] * inv);
+                if (p.apply_gate != 0) {
+                    const size_t gb = (size_t)t * 4096u + (size_t)qh * 512u + 256u;
+                    const float g0 = float(qg[gb + (size_t)col]);
+                    const float g1 = float(qg[gb + (size_t)col + 128u]);
+                    const half s0 = half(1.0f / (1.0f + exp(-g0)));
+                    const half s1 = half(1.0f / (1.0f + exp(-g1)));
+                    out[o + (size_t)col] = half(float(a0) * float(s0));
+                    out[o + (size_t)(col + 128)] = half(float(a1) * float(s1));
+                } else {
+                    out[o + (size_t)col] = a0;
+                    out[o + (size_t)(col + 128)] = a1;
+                }
             }
         }
     }
@@ -1632,22 +1974,7 @@ struct FwhtQuantParams {
     int K;
 };
 
-static inline void fwht8_local(float v[8]) {
-    const float a0 = v[0], a1 = v[1], a2 = v[2], a3 = v[3];
-    const float a4 = v[4], a5 = v[5], a6 = v[6], a7 = v[7];
-    const float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
-    const float b4 = a4 + a5, b5 = a4 - a5, b6 = a6 + a7, b7 = a6 - a7;
-    const float c0 = b0 + b2, c2 = b0 - b2, c1 = b1 + b3, c3 = b1 - b3;
-    const float c4 = b4 + b6, c6 = b4 - b6, c5 = b5 + b7, c7 = b5 - b7;
-    v[0] = c0 + c4;
-    v[4] = c0 - c4;
-    v[1] = c1 + c5;
-    v[5] = c1 - c5;
-    v[2] = c2 + c6;
-    v[6] = c2 - c6;
-    v[3] = c3 + c7;
-    v[7] = c3 - c7;
-}
+
 
 kernel void fwht_quant_256(
     device const half* X [[buffer(0)]],
@@ -1743,6 +2070,7 @@ kernel void rmsnorm_centred_add_fwht_q_1024(
     if (row >= uint(p.rows) || p.dim != 1024) return;
     threadgroup float sh[8];
     threadgroup float shv[128 * 8];
+    threadgroup float shv2[128 * 8];
     const uint lane = tid & 31u;
     const uint sg = tid >> 5;
     device half* xrow = in + (size_t)row * 1024u;
@@ -1791,22 +2119,29 @@ kernel void rmsnorm_centred_add_fwht_q_1024(
     #pragma unroll
     for (int i = 0; i < 8; ++i) shv[int(tid) * 8 + i] = yv[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (int stage = 0; stage < 2; ++stage) {
-        const int mask = 32 << stage;
-        const int tidp = int(tid) ^ mask;
-        const bool hi = (int(tid) & mask) != 0;
-        float nv[8];
+    {
+        // stage 0 (mask 32): read shv, write shv2
+        const int tidp = int(tid) ^ 32;
+        const bool hi = (int(tid) & 32) != 0;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const float a = yv[i];
             const float o = shv[tidp * 8 + i];
+            shv2[int(tid) * 8 + i] = hi ? (o - a) : (a + o);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        // stage 1 (mask 64): read shv2 into registers
+        const int tidp = int(tid) ^ 64;
+        const bool hi = (int(tid) & 64) != 0;
+        float nv[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float a = shv2[int(tid) * 8 + i];
+            const float o = shv2[tidp * 8 + i];
             nv[i] = hi ? (o - a) : (a + o);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) shv[int(tid) * 8 + i] = nv[i];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (int i = 0; i < 8; ++i) yv[i] = nv[i];
     }
@@ -1861,6 +2196,7 @@ kernel void swiglu_fwht_q_3584(
 ) {
     if (int(t) >= p.T) return;
     threadgroup float shv[256 * 14];
+    threadgroup float shv2[256 * 14];
     threadgroup float shm[8];
     const size_t base = (size_t)t * 3584u;
     float yv[14];
@@ -1888,27 +2224,45 @@ kernel void swiglu_fwht_q_3584(
     #pragma unroll
     for (int b = 0; b < 14; ++b) shv[int(tid) * 14 + b] = yv[b];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    #pragma unroll
-    for (int stage = 0; stage < 3; ++stage) {
-        const int mask = 32 << stage;
-        const int tidp = int(tid) ^ mask;
-        const bool hi = (int(tid) & mask) != 0;
-        float nv[14];
+    {
+        // stage 0 (mask 32): read shv, write shv2
+        const int tidp = int(tid) ^ 32;
+        const bool hi = (int(tid) & 32) != 0;
         #pragma unroll
         for (int b = 0; b < 14; ++b) {
             const float a = shv[int(tid) * 14 + b];
             const float o = shv[tidp * 14 + b];
-            nv[b] = hi ? (o - a) : (a + o);
+            shv2[int(tid) * 14 + b] = hi ? (o - a) : (a + o);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        // stage 1 (mask 64): read shv2, write shv
+        const int tidp = int(tid) ^ 64;
+        const bool hi = (int(tid) & 64) != 0;
         #pragma unroll
-        for (int b = 0; b < 14; ++b) shv[int(tid) * 14 + b] = nv[b];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int b = 0; b < 14; ++b) {
+            const float a = shv2[int(tid) * 14 + b];
+            const float o = shv2[tidp * 14 + b];
+            shv[int(tid) * 14 + b] = hi ? (o - a) : (a + o);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        // stage 2 (mask 128): read shv into registers
+        const int tidp = int(tid) ^ 128;
+        const bool hi = (int(tid) & 128) != 0;
+        #pragma unroll
+        for (int b = 0; b < 14; ++b) {
+            const float a = shv[int(tid) * 14 + b];
+            const float o = shv[tidp * 14 + b];
+            yv[b] = hi ? (o - a) : (a + o);
+        }
     }
     float amax = 0.0f;
     #pragma unroll
     for (int b = 0; b < 14; ++b) {
-        yv[b] = shv[int(tid) * 14 + b] * 0.0625f;
+        yv[b] *= 0.0625f;
         amax = max(amax, fabs(yv[b]));
     }
     amax = simd_max(amax);
