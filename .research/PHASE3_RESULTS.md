@@ -5,9 +5,11 @@ work under `/tmp/m5_gpu.lock`, shared port with Wave-8 `bonsai2_llm` activity (A
 numbers include contention; quiet 500-step numbers are the clean steady-state measure).
 
 ## Outcome (honest)
-- Default client step went **87.01 / 94.95 ms p50/p95 → 80.81 / 87.52 ms** in the interleaved
-  30 Hz A/B under shared-GPU contention, and **85.41 / 85.96 ms → 72.96 / 73.65 ms** in the
-  quiet 500-step loop (p95−p50 = 0.69 ms). Peak RSS **1528 → 1369 MB**.
+- Default client step went **85.41 / 85.96 ms → 72.96 / 73.65 ms** in the quiet 500-step loop
+  (p95−p50 = 0.69 ms). Interleaved 30 Hz A/B vs `7de70c4` (`/tmp/dexter_p25_baseline`) under
+  shared-GPU contention: client p50 **82.4 → 81.0 ms**, p95 **90.0 → 87.6 ms**, min
+  **74.1 → 72.8 ms** (trial-median p50 82.9→80.8, 1.026×); the separate `phase2_gate.py` A/B
+  against the Phase-1 137 ms server measured p50 137.1→80.8 ms (1.70×). Peak RSS **1528 → 1369 MB**.
 - **Target <60 ms p50 was NOT reached.** Best clean step is 72.96 ms (replay min 71.57 ms);
   speedup vs official MLX is **2.04×** on quiet 500-step p50 (1.85× on contended A/B p50).
   Per the promotion rules no gate was lowered; INT8 attention / chunkwise GDN / expanded FP16
@@ -26,7 +28,8 @@ numbers include contention; quiet 500-step numbers are the clean steady-state me
 | Stage sum | 83.51 | **71.82** | **−11.69** | |
 | Orchestration/upload/sync/WS | ~2.8 | **~1.1** | −1.7 | single CB/step (vision pair + backbone, 1 wait), no fp16→fp32 token roundtrip, persistent buffers, MRoPE cache |
 | **Client step p50 / p95 (500-step quiet)** | **85.41 / 85.96** | **72.96 / 73.65** | **−12.45 / −12.31** | p95−p50 0.55 → 0.69 ms |
-| **Client A/B p50 / p95 (shared GPU)** | **87.01 / 94.95** | **80.81 / 87.52** | **−6.20 / −7.43** | 3×120 frames vs `/tmp/dexter_baseline_server` |
+| **Client A/B p50 / p95 vs 7de70c4 (shared GPU)** | **82.4 / 90.0** | **81.0 / 87.6** | **−1.37 / −2.38** | 3×120 frames vs `/tmp/dexter_p25_baseline`; min 74.1→72.8 ms; trial median 82.9→80.8 |
+| Client A/B vs Phase-1 137 ms server (`phase2_gate`) | 137.12 / 137.43 | 80.81 / 87.52 | 1.697× | in gate report |
 | Peak RSS | 1528.3 MB | **1369.0 MB** | −159 MB | |
 
 Language sub-bucket after Phase 3 (Track1 profile, ms): W8A8/FP16 GEMMs 19.57, GDN delta
@@ -42,7 +45,7 @@ embed/residual/dispatch ~2.46. ViT after Phase 3: FP16 attention ~10.4 ms (~24 T
 | Official MLX server | 149.2 / 153.1 | — | 1948.7 MB | baseline | baseline | 1.00× |
 | dexter-metal FP16 (`DEXTER_FP16=1`) | 122.5 / 123.0 | 123.6 / 124.4 | 1801–1806 MB | 0.16 | 0.0385 | 1.22× |
 | Phase 2.5 default (FWHT hybrid) | 87.0 / 95.0 | 85.4 / 86.0 | 1528.3 MB | 0.6375 | 0.2294 | 1.71× |
-| **Phase 3 default** | **80.81 / 87.52** (A/B, contended); **72.96 / 73.65** (500-step quiet) | **72.96 / 73.65** | **1369.0 MB** | **0.9894** | **0.2769** | **2.04× (quiet) / 1.85× (A/B)** |
+| **Phase 3 default** | vs 7de70c4 A/B: **82.4→81.0 / 90.0→87.6**; quiet **72.96 / 73.65** | **72.96 / 73.65** | **1369.0 MB** | **0.9894** | **0.2769** | **2.04× (quiet) / 1.85× (A/B vs Phase-1)** |
 
 ## Promotion gate verification (merged main, full `phase2_gate.py` PASS)
 1. Golden fixtures: **19/19 PASS**, gesture/status 19/19 exact, pointer max **0.9894 px** (≤1.0),
