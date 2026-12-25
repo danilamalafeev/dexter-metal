@@ -19,12 +19,18 @@ All figures on M5 Pro with `/tmp/m5_gpu.lock` held; another benchmark shared the
 the session, so latencies are interleaved A/B medians/quiet-window p50/p95. The official MLX
 row is the Python/MLX `dexter-server --device mlx` reference.
 
-| implementation | client step p50 / p95 | 500-step p50 / p95 | peak RSS | golden fixtures | WS trace replay |
-|---|---:|---:|---:|---:|---:|
-| Official MLX server | 149.2 / 153.1 ms | — | 1948.7 MB | baseline | baseline |
-| **dexter-metal FP16** (`DEXTER_FP16=1`) | 122.5 / 123.0 ms | 123.6 / 124.4 ms | **1801–1806 MB** | 19/19, max **0.16 px** | 8/8, max **0.04 px** |
-| **dexter-metal Phase 2.5 default** | 87.0 / 95.0 ms | 85.4 / 86.0 ms | 1528–1534 MB | 19/19, max 0.64 px | 8/8, max 0.23 px |
-| **dexter-metal Phase 3 default** (packed ViT + expanded FWHT W8A8 + single CB) | **80.8 / 87.5 ms** (A/B, shared GPU); **72.96 / 73.65 ms** (500-step quiet) | **72.96 / 73.65 ms** | **1369 MB** | 19/19, max **0.99 px** | 8/8, max **0.28 px** |
+| implementation | client step p50 / p95 (clean 3×120 A/B) | 500-step p50 / p95 | peak RSS | golden fixtures | WS trace replay | speedup vs MLX |
+|---|---:|---:|---:|---:|---:|---:|
+| Official MLX server | 148.6 / 150.2 ms | 148.9 / 149.9 ms | 1923 MB | baseline | baseline | 1.00× |
+| **dexter-metal FP16** (`DEXTER_FP16=1`) | 119.9 / 120.5 ms | 120.3 / 120.8 ms | **1801 MB** | 19/19, max **0.16 px** | 8/8, max **0.04 px** | 1.24× |
+| **dexter-metal default** (Phase 3: packed ViT + expanded FWHT W8A8 + single CB) | **81.3 / 87.1 ms** | **72.55 / 72.76 ms** | **1368 MB** | 19/19, max **0.99 px** | 8/8, max **0.28 px** | **1.83× client / 2.05× 500-step** |
+
+Quiet-machine clean run (3 interleaved trials/arm, 30 Hz client; 15–20 s cooldown and no sibling
+GPU jobs; full data in `.research/CLEAN_AB_RESULTS.md`). Phase 2.5 progression was 87.0 / 95.0 ms
+client and 85.4 / 86.0 ms 500-step at 1528 MB; Phase 3 moved it to the table above. Concurrent
+multi-session probe: dexter-metal is single-occupant (protocol v106): 2 of 3 simultaneous clients
+get close 1008 "another client is connected"; sequential sessions run cleanly (~1365 MB RSS, no
+state bleed) — see `.research/MULTI_AGENT_PROBE.md`.
 
 Default hybrid (Phase 3): offline block-wise FWHT (B=256) rotated W8A8 INT8 MPP for language
 MLP + `q_proj` + 17/18 GDN projections (FP16 `k,v,o` plus small GDN layer-1/2 exceptions) and
@@ -119,7 +125,7 @@ Options: `--keep-running` or `--idle-stop-min M` (default 15 min without use), `
 control. Install it next to this repo, then point it at `dexter-metal`:
 
 ```bash
-cd /Users/danilamalafeev/Documents
+cd ~/Documents
 git clone --recurse-submodules https://github.com/Steelman-Labs/open-skydive.git
 cd open-skydive
 # GigaAM extra is required for Russian+English CPU streaming STT (v4_rnnt, ~486 MB)
@@ -155,7 +161,7 @@ that starts `dexter-server --keep-running`, waits for readiness, launches `open-
 always stops `dexter-server` on exit:
 
 ```bash
-cd /Users/danilamalafeev/Documents/dexter-metal
+cd ~/Documents/dexter-metal
 ./scripts/run_with_skydive.sh
 ```
 
@@ -176,7 +182,7 @@ python3 scripts/run_e2e_client.py --server-cmd "./build/dexter-server --host 127
 python3 scripts/run_500_steps.py --server-cmd "./build/dexter-server --host 127.0.0.1 --port {port} --weights-dir models/dexter-1-0.8b --keep-running" --steps 500
 python3 scripts/phase2_gate.py --workdir . --candidate-cmd "<server cmd>" --steps 500
 # real open-skydive Desktop + dexter_client wire test (headless fake adapter)
-/Users/danilamalafeev/Documents/open-skydive/.venv/bin/python scripts/test_open_skydive_wire.py \
+~/Documents/open-skydive/.venv/bin/python scripts/test_open_skydive_wire.py \
   --server-cmd "./build/dexter-server --host 127.0.0.1 --port {port} --weights-dir models/dexter-1-0.8b --keep-running"
 ```
 

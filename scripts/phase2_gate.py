@@ -18,8 +18,8 @@ summary.
 
 Example (full gate, 500 steps):
   python3 scripts/phase2_gate.py \
-    --workdir /Users/danilamalafeev/Documents/dexter-metal/.worktrees/w2_lang_int8 \
-    --candidate-cmd "/.../w2_lang_int8/build/dexter-server --host 127.0.0.1 --port {port} --weights-dir /Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b --keep-running" \
+    --workdir .worktrees/w2_lang_int8 \
+    --candidate-cmd "/.../w2_lang_int8/build/dexter-server --host 127.0.0.1 --port {port} --weights-dir models/dexter-1-0.8b --keep-running" \
     --env DEXTER_LANG_INT8=1 \
     --steps 500 --trials 3 --frames 120
 
@@ -39,8 +39,8 @@ import time
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
-MAIN_GOLDEN = Path("/Users/danilamalafeev/Documents/dexter-metal/tests/golden")
-MAIN_MODEL = Path("/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b")
+MAIN_GOLDEN = Path(os.environ.get("DEXTER_GOLDEN_DIR", str(PROJECT / "tests" / "golden")))
+MAIN_MODEL = Path(os.environ.get("DEXTER_MODEL_DIR", str(PROJECT / "models" / "dexter-1-0.8b")))
 sys.path.insert(0, str(PROJECT / "scripts"))
 from gpu_lock import GpuLock  # noqa: E402
 

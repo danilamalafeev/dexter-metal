@@ -7,14 +7,15 @@ Stdlib only. Example:
 """
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
-MAIN_GOLDEN = Path("/Users/danilamalafeev/Documents/dexter-metal/tests/golden")
-MAIN_MODEL = Path("/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b")
+MAIN_GOLDEN = Path(os.environ.get("DEXTER_GOLDEN_DIR", str(PROJECT / "tests" / "golden")))
+MAIN_MODEL = Path(os.environ.get("DEXTER_MODEL_DIR", str(PROJECT / "models" / "dexter-1-0.8b")))
 
 
 def default_golden():

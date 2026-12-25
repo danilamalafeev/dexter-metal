@@ -38,7 +38,6 @@ def find_golden():
         [
             HERE / "tests" / "golden",
             HERE.parent.parent / "tests" / "golden",
-            Path("/Users/danilamalafeev/Documents/dexter-metal/tests/golden"),
         ],
         "DEXTER_GOLDEN_DIR",
     )
@@ -49,7 +48,6 @@ def find_tokenizer():
         [
             HERE / "models" / "dexter-1-0.8b" / "tokenizer.bin",
             HERE.parent.parent / "models" / "dexter-1-0.8b" / "tokenizer.bin",
-            Path("/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b/tokenizer.bin"),
         ],
         "DEXTER_TOKENIZER",
     )

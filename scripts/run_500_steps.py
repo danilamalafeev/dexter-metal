@@ -25,8 +25,9 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_util import spawn_server, stop_server, tail_log  # noqa: E402
 
-REF_SRC = "/tmp/dexter-ref/src"
-for _p in (REF_SRC, "/tmp/dexter-ref/src/interfaces"):
+REF_DIR = os.environ.get("DEXTER_REF_DIR", "/tmp/dexter-ref")
+REF_SRC = REF_DIR + "/src"
+for _p in (REF_SRC, REF_DIR + "/src/interfaces"):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -80,12 +81,12 @@ def fd_count(pid):
 
 def spawn_official():
     cmd = [
-        "/tmp/dexter-ref/src/server/.venv/bin/python", "-m", "dexter_server.server",
+        REF_DIR + "/src/server/.venv/bin/python", "-m", "dexter_server.server",
         "serve", "--host", "127.0.0.1", "--port", "{port}", "--device", "mlx",
         "--keep-running",
     ]
     return spawn_server(
-        cmd, cwd="/tmp/dexter-ref/src/server", env={"PYTHONPATH": REF_SRC},
+        cmd, cwd=REF_DIR + "/src/server", env={"PYTHONPATH": REF_SRC},
         log_path=PROJECT / "build" / "steps_official_server.log",
         label="steps-official", ready_timeout=180.0,
     )
@@ -159,9 +160,7 @@ def main():
                 srv = spawn_server(cmd, cwd=PROJECT, log_path=PROJECT / "build" / "steps_fake_server.log",
                                    label="steps-fake", ready_timeout=args.ready_timeout)
             else:
-                models = PROJECT / "models" / "dexter-1-0.8b"
-                if not models.is_dir():
-                    models = Path("/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b")
+                models = Path(os.environ.get("DEXTER_MODEL_DIR", str(PROJECT / "models" / "dexter-1-0.8b")))
                 cmd = [
                     str(PROJECT / "build" / "dexter-server"), "--host", "127.0.0.1",
                     "--port", "{port}", "--weights-dir", str(models),

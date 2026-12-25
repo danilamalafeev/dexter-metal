@@ -83,7 +83,7 @@ def official_runner_bench(n_iters=20):
     import mlx.core as mx
     import torch
 
-    model_dir = Path("/tmp/dexter-model")
+    model_dir = Path(os.environ.get("DEXTER_MODEL_RAW", "/tmp/dexter-model"))
     mx.set_cache_limit(0)
     with loadable_checkpoint(model_dir) as ckpt:
         pretrained = ckpt / "pretrained_model"

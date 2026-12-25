@@ -12,7 +12,7 @@ venv python or system python3 if websockets/msgpack/PIL/httpx/numpy exist.
 
 Examples:
   # spawn official MLX server under gpu lock
-  python3 /Users/danilamalafeev/Documents/dexter-metal/scripts/gpu_lock.py -- \
+  python3 scripts/gpu_lock.py -- \
       python3 scripts/run_e2e_client.py --official --log build/e2e_official.log
   # spawn dexter-metal server binary
   python3 scripts/run_e2e_client.py \
@@ -33,7 +33,7 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_util import spawn_server, stop_server, tail_log  # noqa: E402
 
-REF = Path("/tmp/dexter-ref")
+REF = Path(os.environ.get("DEXTER_REF_DIR", "/tmp/dexter-ref"))
 for p in (str(REF / "src"), str(REF / "src" / "interfaces"), str(REF / "src" / "client")):
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -287,12 +287,12 @@ def make_fake_types(mods):
 
 def spawn_official(port=None, log_path=None):
     cmd = [
-        "/tmp/dexter-ref/src/server/.venv/bin/python", "-m", "dexter_server.server",
+        str(REF / "src" / "server" / ".venv" / "bin" / "python"), "-m", "dexter_server.server",
         "serve", "--host", "127.0.0.1", "--port", "{port}", "--device", "mlx",
         "--keep-running",
     ]
     return spawn_server(
-        cmd, cwd="/tmp/dexter-ref/src/server", env={"PYTHONPATH": "/tmp/dexter-ref/src"},
+        cmd, cwd=str(REF / "src" / "server"), env={"PYTHONPATH": str(REF / "src")},
         log_path=log_path or (PROJECT / "build" / "e2e_official_server.log"),
         label="e2e-official", ready_timeout=180.0,
     )

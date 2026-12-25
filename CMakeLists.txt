@@ -109,8 +109,8 @@ function(dexter_configure_target target)
     "${CMAKE_BINARY_DIR}"
     ${DEXTER_MPP_INCLUDE_DIR})
   target_compile_options(${target} PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O2 -ffp-contract=off>
-    $<$<COMPILE_LANGUAGE:OBJCXX>:-O2 -fobjc-arc -ffp-contract=off>
+    $<$<COMPILE_LANGUAGE:CXX>:-O2 -ffp-contract=off -Wno-deprecated-declarations>
+    $<$<COMPILE_LANGUAGE:OBJCXX>:-O2 -fobjc-arc -ffp-contract=off -Wno-deprecated-declarations>
     -fno-omit-frame-pointer)
   target_compile_definitions(${target} PRIVATE
     DEXTER_SOURCE_DIR="${CMAKE_SOURCE_DIR}"

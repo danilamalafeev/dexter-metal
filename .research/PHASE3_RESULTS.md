@@ -4,12 +4,25 @@ Date: 2026-12-25. Host: Apple M5 Pro (20-core GPU, 48 GB, macOS 27.2.1 / Metal 4
 work under `/tmp/m5_gpu.lock`, shared port with Wave-8 `bonsai2_llm` activity (A/B interleaved
 numbers include contention; quiet 500-step numbers are the clean steady-state measure).
 
+## Final clean quiet-machine A/B (Step 2 of release pass; no sibling GPU jobs, cooldown respected)
+3 interleaved trials/arm × 120 frames at 30 Hz, fresh server per block, plus 500-step runs:
+| implementation | client p50 trials → median | client p95 trials → median | min ms | 500-step p50 / p95 | peak RSS | speedup vs MLX |
+|---|---:|---:|---:|---:|---:|---:|
+| Official MLX server | 148.17/148.80/148.63 → **148.63** | 150.24/151.46/149.59 → **150.24** | 147.70 | 148.90 / 149.94 | 1922.5 MB | 1.00× |
+| dexter-metal FP16 (`DEXTER_FP16=1`) | 119.84/120.17/119.92 → **119.92** | 120.61/120.54/120.50 → **120.54** | 119.01 | 120.30 / 120.79 | 1799–1802 MB | 1.24× |
+| **dexter-metal default (Phase 3)** | 81.46/81.25/80.45 → **81.25** | 87.06/87.22/87.01 → **87.06** | 72.61 | **72.55 / 72.76** | **1368.4 MB** | **1.83× A/B / 2.05× 500-step** |
+
+The clean 500-step floor is 72.55 ms p50 (min 71.55), confirming the quiet ~73 ms floor; the
+30 Hz paced client A/B includes harness pacing/detection overhead and lands at 81.25 ms p50 /
+87.06 ms p95 consistently across trials. 3-agent probe (`.research/MULTI_AGENT_PROBE.md`):
+single-occupant at v106 (2/3 concurrent clients refused 1008; sequential sessions clean,
+peak RSS 1365 MB).
+
 ## Outcome (honest)
-- Default client step went **85.41 / 85.96 ms → 72.96 / 73.65 ms** in the quiet 500-step loop
-  (p95−p50 = 0.69 ms). Interleaved 30 Hz A/B vs `7de70c4` (`/tmp/dexter_p25_baseline`) under
-  shared-GPU contention: client p50 **82.4 → 81.0 ms**, p95 **90.0 → 87.6 ms**, min
-  **74.1 → 72.8 ms** (trial-median p50 82.9→80.8, 1.026×); the separate `phase2_gate.py` A/B
-  against the Phase-1 137 ms server measured p50 137.1→80.8 ms (1.70×). Peak RSS **1528 → 1369 MB**.
+- Final clean quiet-machine numbers: **72.55 / 72.76 ms** 500-step p50/p95 (min 71.55), client
+  A/B p50 **81.25** / p95 **87.06** (min 72.61), peak RSS **1368 MB**; **1.83× client A/B /
+  2.05× 500-step** vs official MLX (148.63 / 148.90 ms). Earlier contention-polluted runs are
+  retained in the tables below but are superseded by the clean Step 2 block above.
 - **Target <60 ms p50 was NOT reached.** Best clean step is 72.96 ms (replay min 71.57 ms);
   speedup vs official MLX is **2.04×** on quiet 500-step p50 (1.85× on contended A/B p50).
   Per the promotion rules no gate was lowered; INT8 attention / chunkwise GDN / expanded FP16

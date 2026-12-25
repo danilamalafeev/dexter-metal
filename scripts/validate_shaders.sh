@@ -12,13 +12,8 @@ fi
 
 DEBUG_LAYER=0
 REQUIRE_ALL=0
-GOLDEN_DIR="${GOLDEN_DIR:-/Users/danilamalafeev/Documents/dexter-metal/tests/golden}"
-if [ -d "$ROOT/tests/golden" ]; then GOLDEN_DIR="$ROOT/tests/golden"; fi
-if [ -d "$ROOT/models/dexter-1-0.8b" ]; then
-  MODEL_DIR="${MODEL_DIR:-$ROOT/models/dexter-1-0.8b}"
-else
-  MODEL_DIR="${MODEL_DIR:-/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b}"
-fi
+GOLDEN_DIR="${GOLDEN_DIR:-$ROOT/tests/golden}"
+MODEL_DIR="${MODEL_DIR:-$ROOT/models/dexter-1-0.8b}"
 LOG_DIR="${LOG_DIR:-$ROOT/build/validation_logs}"
 PY="${PYTHON:-python3}"
 

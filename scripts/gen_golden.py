@@ -17,8 +17,9 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 PROJECT = Path(__file__).resolve().parent.parent
-MODEL_DIR = Path("/tmp/dexter-model")
-sys.path.insert(0, "/tmp/dexter-ref/src")
+_REF_DIR = Path(os.environ.get("DEXTER_REF_DIR", "/tmp/dexter-ref"))
+MODEL_DIR = Path(os.environ.get("DEXTER_MODEL_RAW", os.environ.get("DEXTER_MODEL_DIR", "/tmp/dexter-model")))
+sys.path.insert(0, str(_REF_DIR / "src"))
 
 
 def make_trajectory(name, w, h, n_frames, requests, instruction, state_fn, seed=0):

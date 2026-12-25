@@ -151,10 +151,10 @@ def align64(x: int) -> int:
 def main():
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model-dir", default="/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b")
+    ap.add_argument("--model-dir", default=os.environ.get("DEXTER_MODEL_DIR", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "dexter-1-0.8b")))
     ap.add_argument("--weights", default=None, help="weights.bin (default <model-dir>/weights.bin)")
     ap.add_argument("--manifest", default=None, help="manifest.json (default <model-dir>/manifest.json)")
-    ap.add_argument("--out", default="/tmp/dexter-i8-vision/weights_i8_vision.bin")
+    ap.add_argument("--out", default=os.environ.get("DEXTER_I8_VISION_OUT", "/tmp/dexter-i8-vision/weights_i8_vision.bin"))
     ap.add_argument(
         "--fwht-block",
         type=int,

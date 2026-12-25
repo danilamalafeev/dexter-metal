@@ -20,19 +20,19 @@ cp build/dexter-server /tmp/dexter_baseline_server
 | text bench | `build/test_text` | `88c50ee20d11ecb3dc405872ceef1f7804c04f7a726ed40440b989da8a8a3e8e` |
 | vision bench | `build/test_vision` | `ab2c5621e59998bcd9108be10aaba0deac9df4030774e076f5eead7fbfe520dc` |
 | preproc test | `build/test_preproc` | `636cf2a21f782e22d800055273c99752c2dd65688ed362485caf75120ca2cd70` |
-| weights.bin (model) | `/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b/weights.bin` | `13365338130bd1f4494d6a854d84d5c776751fc9864be9d131619a7972daee31` |
+| weights.bin (model) | `~/Documents/dexter-metal/models/dexter-1-0.8b/weights.bin` | `13365338130bd1f4494d6a854d84d5c776751fc9864be9d131619a7972daee31` |
 | tokenizer.bin | `.../dexter-1-0.8b/tokenizer.bin` | `13f174435e5b53b8bba2ef995c603b2fd091ac958023be96b2bcb0593f34e292` |
 | model manifest.json | `.../dexter-1-0.8b/manifest.json` | `24b597be8c1e332d399a13e3dff3b8d7f0d97cf753f1bda10eeef233f7dfe7bc` |
 | model_settings.json | `.../dexter-1-0.8b/model_settings.json` | `146b585d31163b9bcbf77fc222749784cab5456b2e82eda86dbd9467027a5f3c` |
 
 Build commit: `d4c5663b87842ff16af6a51d8320f9517beba022` (Phase 1 results report).
 Weights: 486 tensors, 1710.4 MB (`vis` 201.2 MB, `embed_tokens` 508.6 MB, language excl. embed 996.3 MB, heads 4.3 MB; 1705.9 MB fp16 + 4.5 MB fp32).
-Golden fixtures (read-only): `/Users/danilamalafeev/Documents/dexter-metal/tests/golden/` (19 fixtures + `ws_trace.bin`).
+Golden fixtures (read-only): `~/Documents/dexter-metal/tests/golden/` (19 fixtures + `ws_trace.bin`).
 
 ## 2. GPU contention context (important)
 
 The GPU is shared with another active swarm (`bonsai2_llm` from `ternary module/.worktrees/w6_*`).
-All runs were wrapped with `python3 /Users/danilamalafeev/Documents/dexter-metal/scripts/gpu_lock.py -- <cmd>`
+All runs were wrapped with `python3 ~/Documents/dexter-metal/scripts/gpu_lock.py -- <cmd>`
 and the harnesses were called with `--no-lock` to keep a single lock acquisition. The other swarm does
 not take `/tmp/m5_gpu.lock`, so it inflates absolute timings intermittently:
 
@@ -163,15 +163,15 @@ Startup: server ready (TCP listen) 0.30–0.54 s; warmup probe 0.17–0.27 s; fu
   (JSON/markdown parsing, env overrides, p50/p95 aggregation).
 - `scripts/phase2_gate.py`: validated with the full 6-phase gate above (`--steps 30`, overall PASS);
   all reports under `build/phase2_gate_smoke/` (gitignored).
-- All GPU runs executed under `/Users/danilamalafeev/Documents/dexter-metal/scripts/gpu_lock.py -- ...`
+- All GPU runs executed under `~/Documents/dexter-metal/scripts/gpu_lock.py -- ...`
   with `--no-lock` passed to harnesses to avoid nested lock acquisition.
 
 ### Reproduce commands
 
 ```bash
-LOCK=/Users/danilamalafeev/Documents/dexter-metal/scripts/gpu_lock.py
-GOLD=/Users/danilamalafeev/Documents/dexter-metal/tests/golden
-MODEL=/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b
+LOCK=~/Documents/dexter-metal/scripts/gpu_lock.py
+GOLD=~/Documents/dexter-metal/tests/golden
+MODEL=~/Documents/dexter-metal/models/dexter-1-0.8b
 
 # stage timings
 python3 $LOCK -- python3 scripts/stage_bench.py --no-lock --build-dir build \

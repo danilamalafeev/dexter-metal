@@ -62,7 +62,8 @@ def main():
     ap.add_argument("--force", action="store_true")
     args = ap.parse_args()
     out = Path(args.out_dir)
-    raw = Path(args.raw_dir) if args.raw_dir else (Path("/tmp/dexter-model") if Path("/tmp/dexter-model/pretrained_model/model.safetensors").is_file() else out / "raw")
+    raw_env = os.environ.get("DEXTER_MODEL_RAW", "/tmp/dexter-model")
+    raw = Path(args.raw_dir) if args.raw_dir else (Path(raw_env) if Path(raw_env, "pretrained_model", "model.safetensors").is_file() else out / "raw")
 
     if not args.force and all((out / f).is_file() for f in OUTPUTS):
         print(f"already prepared: {out} (use --force to rebuild)")

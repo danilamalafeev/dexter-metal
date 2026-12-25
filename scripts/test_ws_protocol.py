@@ -36,7 +36,6 @@ def find_golden():
     cands = [
         HERE / "tests" / "golden",
         HERE.parent.parent / "tests" / "golden",
-        Path("/Users/danilamalafeev/Documents/dexter-metal/tests/golden"),
     ]
     if os.environ.get("DEXTER_GOLDEN_DIR"):
         cands.insert(0, Path(os.environ["DEXTER_GOLDEN_DIR"]))
@@ -50,7 +49,6 @@ def find_weights_dir():
     cands = [
         HERE / "models" / "dexter-1-0.8b",
         HERE.parent.parent / "models" / "dexter-1-0.8b",
-        Path("/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b"),
     ]
     for c in cands:
         if (c / "model_settings.json").exists():

@@ -1,6 +1,6 @@
 # Open-SkyDive integration + release prep (Phase 2.5 release)
 
-- open-skydive cloned to `/Users/danilamalafeev/Documents/open-skydive` (`--recurse-submodules`,
+- open-skydive cloned to `~/Documents/open-skydive` (`--recurse-submodules`,
   dexter submodule 12c3601, protocol v106).
 - Installed with `uv sync --extra gigaam` (GigaAM extra exact name `gigaam`); model `v4_rnnt`
   (~464 MB) downloaded and loaded on CPU. Note: `uv sync --extra gigaam` resolves torch 2.16.0,

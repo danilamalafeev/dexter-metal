@@ -21,8 +21,8 @@ All GPU work runs under the exclusive GPU lock (/tmp/m5_gpu.lock) unless
 
 Example:
   python3 scripts/stage_bench.py --build-dir build \
-    --golden-dir /Users/danilamalafeev/Documents/dexter-metal/tests/golden \
-    --model-dir /Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b \
+    --golden-dir tests/golden \
+    --model-dir models/dexter-1-0.8b \
     --fixture click_save_f002 --iters 5 --env DEXTER_LANG_INT8=1
 """
 import argparse
@@ -40,8 +40,8 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT / "scripts"))
 from gpu_lock import GpuLock  # noqa: E402
 
-MAIN_GOLDEN = Path("/Users/danilamalafeev/Documents/dexter-metal/tests/golden")
-MAIN_MODEL = Path("/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b")
+MAIN_GOLDEN = Path(os.environ.get("DEXTER_GOLDEN_DIR", str(PROJECT / "tests" / "golden")))
+MAIN_MODEL = Path(os.environ.get("DEXTER_MODEL_DIR", str(PROJECT / "models" / "dexter-1-0.8b")))
 
 
 def default_golden():

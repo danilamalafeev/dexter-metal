@@ -13,6 +13,7 @@ Needs msgpack + websockets (present in system python and the official venv).
 """
 import argparse
 import json
+import os
 import struct
 import sys
 import time
@@ -27,7 +28,7 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_util import spawn_server, stop_server, tail_log  # noqa: E402
 
-MAIN_GOLDEN = Path("/Users/danilamalafeev/Documents/dexter-metal/tests/golden")
+MAIN_GOLDEN = Path(os.environ.get("DEXTER_GOLDEN_DIR", str(PROJECT / "tests" / "golden")))
 
 
 def read_trace(path):

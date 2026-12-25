@@ -1,7 +1,7 @@
 # Phase 1 results — correctness-first native C++20 + Metal 4.1 engine + WS server
 
 ## Build & artifacts
-- Standalone repo `/Users/danilamalafeev/Documents/dexter-metal`, zero third-party C++ deps
+- Standalone repo `~/Documents/dexter-metal`, zero third-party C++ deps
   (system frameworks only; vendored patched stb_image for exact libjpeg-compatible decode,
   Tokenizer BPE in C++, Metal 4.1 MPP runtime-compiled shaders with MTLLanguageVersion4_1).
 - Launch (compatible with `DEXTER_SERVER_URL=ws://127.0.0.1:8765/ws`):

@@ -32,6 +32,7 @@ import math
 import os
 import shlex
 import socket
+import os
 import statistics
 import subprocess
 import sys
@@ -40,13 +41,14 @@ import time
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, "/tmp/dexter-ref/src")
-sys.path.insert(0, "/tmp/dexter-ref/src/interfaces")
-sys.path.insert(0, "/tmp/dexter-ref/src/client")
+REF_DIR = os.environ.get("DEXTER_REF_DIR", "/tmp/dexter-ref")
+sys.path.insert(0, REF_DIR + "/src")
+sys.path.insert(0, REF_DIR + "/src/interfaces")
+sys.path.insert(0, REF_DIR + "/src/client")
 sys.path.insert(0, str(PROJECT / "scripts"))
 from gpu_lock import GpuLock  # noqa: E402
 
-MAIN_MODEL = Path("/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b")
+MAIN_MODEL = Path(os.environ.get("DEXTER_MODEL_DIR", str(PROJECT / "models" / "dexter-1-0.8b")))
 LOCAL_MODEL = PROJECT / "models" / "dexter-1-0.8b"
 
 
@@ -338,7 +340,7 @@ def run_trial(label, cmd_template, cwd, env_overrides, frames, request_every,
     t_spawn = time.perf_counter()
     if official:
         cmd = [
-            "/tmp/dexter-ref/src/server/.venv/bin/python", "-m", "dexter_server.server",
+            REF_DIR + "/src/server/.venv/bin/python", "-m", "dexter_server.server",
             "serve", "--host", "127.0.0.1", "--port", str(port), "--device", "mlx", "--keep-running",
         ]
         env["PYTHONPATH"] = "/tmp/dexter-ref/src"

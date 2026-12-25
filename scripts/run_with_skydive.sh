@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Start dexter-metal (--keep-running), wait for readiness, run open-skydive,
 # and always stop dexter-server on exit.  Launch open-skydive from its checkout:
-#   /Users/danilamalafeev/Documents/dexter-metal/scripts/run_with_skydive.sh
+#   ./scripts/run_with_skydive.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SKYDIVE_DIR="${SKYDIVE_DIR:-/Users/danilamalafeev/Documents/open-skydive}"
+SKYDIVE_DIR="${SKYDIVE_DIR:-$(cd "$ROOT/.." && pwd)/open-skydive}"
 WEIGHTS_DIR="${DEXTER_WEIGHTS_DIR:-$ROOT/models/dexter-1-0.8b}"
 HOST="${DEXTER_HOST:-127.0.0.1}"
 PORT="${DEXTER_PORT:-8765}"

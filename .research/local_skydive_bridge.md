@@ -1,6 +1,6 @@
 # OpenSkydive `/v1/responses` contract and local `bonsai2_llm` bridge design
 
-Source of truth: `/Users/danilamalafeev/Documents/open-skydive` (HEAD at Phase 2.5 integration;
+Source of truth: `~/Documents/open-skydive` (HEAD at Phase 2.5 integration;
 `open_skydive` 0.1.0, pinned `dexter` submodule 0.1.4, protocol v106). Everything below is
 taken verbatim from the source cited; no guessed fields.
 

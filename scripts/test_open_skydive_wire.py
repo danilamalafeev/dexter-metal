@@ -3,7 +3,7 @@
 
 Run with the open-skydive virtualenv python (editable installs of open_skydive,
 dexter_client, vla_protocol from open-skydive/dexter):
-  /Users/danilamalafeev/Documents/open-skydive/.venv/bin/python \
+  ~/Documents/open-skydive/.venv/bin/python \
       scripts/test_open_skydive_wire.py \
       --server-cmd "./build/dexter-server --host 127.0.0.1 --port {port} \
         --weights-dir models/dexter-1-0.8b --keep-running"
@@ -23,7 +23,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-DEXTER_METAL = Path("/Users/danilamalafeev/Documents/dexter-metal")
+DEXTER_METAL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(DEXTER_METAL / "scripts"))
 from gpu_lock import GpuLock  # noqa: E402
 from harness_util import spawn_server, stop_server, tail_log  # noqa: E402

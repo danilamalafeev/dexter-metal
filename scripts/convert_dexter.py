@@ -202,7 +202,7 @@ def convert_tokenizer(processor_dir: str, out_dir: str):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model-dir", default="/tmp/dexter-model")
+    ap.add_argument("--model-dir", default=os.environ.get("DEXTER_MODEL_RAW", "/tmp/dexter-model"))
     ap.add_argument("--out-dir", default=None)
     ap.add_argument("--tokenizer-only", action="store_true")
     args = ap.parse_args()

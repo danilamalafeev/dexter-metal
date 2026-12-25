@@ -211,5 +211,5 @@ CPU heads between wait and reply. Expectation: eliminates 2 commit/wait round tr
   N-step stability, MTL_SHADER_VALIDATION=1 checks, interleaved A/B; prints consolidated PASS/FAIL
   plus JSON report + markdown summary.
 - Always wrap GPU commands with
-  `python3 /Users/danilamalafeev/Documents/dexter-metal/scripts/gpu_lock.py -- <cmd>` and pass
+  `python3 ~/Documents/dexter-metal/scripts/gpu_lock.py -- <cmd>` and pass
   `--no-lock` to these tools to avoid nested lock acquisition; use interleaved A/B under contention.

@@ -246,8 +246,8 @@ bool dir_exists(const std::string& p) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string weights_path = "/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b/weights.bin";
-  std::string golden_root = "/Users/danilamalafeev/Documents/dexter-metal/tests/golden";
+  std::string weights_path = "models/dexter-1-0.8b/weights.bin";
+  std::string golden_root = "tests/golden";
   int only = -1;
   int bench_iters = 10;
   bool do_bench = true;

@@ -447,10 +447,10 @@ def convert(weights_path, manifest_path, out_path, skip_patterns, fwht_block=256
 
 def main():
     ap = argparse.ArgumentParser(description="Quantize Dexter language backbone linears to W8A8 int8 sidecar")
-    default_model = "/Users/danilamalafeev/Documents/dexter-metal/models/dexter-1-0.8b"
+    default_model = os.environ.get("DEXTER_MODEL_DIR", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "dexter-1-0.8b"))
     ap.add_argument("--weights", default=os.path.join(default_model, "weights.bin"))
     ap.add_argument("--manifest", default=None, help="manifest.json (default: alongside --weights)")
-    ap.add_argument("--out", default="/tmp/dexter-i8-lang/weights_i8_lang.bin")
+    ap.add_argument("--out", default=os.environ.get("DEXTER_I8_LANG_OUT", "/tmp/dexter-i8-lang/weights_i8_lang.bin"))
     ap.add_argument(
         "--skip",
         default="",
