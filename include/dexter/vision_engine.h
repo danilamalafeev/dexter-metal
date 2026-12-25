@@ -28,6 +28,17 @@ class VisionEngine {
                    const uint16_t* patches2, int gh2, int gw2,
                    std::vector<float>& out1, std::vector<float>& out2, std::string* err);
 
+  // Phase 3 Track 3 additive single-command-buffer plumbing.
+  // Encode one input into caller-owned command buffer `cb` (opaque
+  // id<MTLCommandBuffer>) without committing/waiting and without the CPU
+  // fp16->fp32 token conversion. `slot` selects 0 or 1, each with its own
+  // persistent patch-input and token-output buffers so frame + fovea can be
+  // recorded into one command buffer without aliasing. `tokens_buffer(slot)`
+  // returns the opaque id<MTLBuffer> holding fp16 tokens [M,1024] once the
+  // command buffer has completed.
+  bool encode_into(void* cb, int slot, const uint16_t* patches, int gh, int gw, std::string* err);
+  const void* tokens_buffer(int slot) const;
+
  private:
   struct Impl;
   Impl* impl_ = nullptr;

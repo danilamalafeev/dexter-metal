@@ -132,6 +132,10 @@ foreach(f src/main.cpp src/ws_server.cpp src/msgpack.cpp)
     list(APPEND DEXTER_SERVER_MISSING "${f}")
   endif()
 endforeach()
+# Track 3 additive single-CB pipeline orchestration (optional, server-only).
+if(EXISTS "${CMAKE_SOURCE_DIR}/src/pipeline_runner.mm")
+  list(APPEND DEXTER_SERVER_ONLY src/pipeline_runner.mm)
+endif()
 
 if(NOT DEXTER_CORE_MISSING AND NOT DEXTER_SERVER_MISSING)
   add_executable(dexter-server
