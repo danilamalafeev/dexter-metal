@@ -355,17 +355,40 @@ int main(int argc, char** argv) {
     double frame_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     double fovea_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
 
+    std::vector<float> pair_frame, pair_fovea;
+    auto tp0 = std::chrono::steady_clock::now();
+    bool pair_ok = false;
+    if (!frame_only) {
+      pair_ok = engine.encode_pair(frame_patches.data(), gh, gw, fovea_patches.data(), fgh, fgw,
+                                   pair_frame, pair_fovea, &err);
+      if (!pair_ok) {
+        std::fprintf(stderr, "%s pair encode failed: %s\n", fdir.c_str(), err.c_str());
+        ++failures;
+      }
+    }
+    auto tp1 = std::chrono::steady_clock::now();
+    const double pair_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
     Metrics mf = compare(out_frame, golden_frame);
     Metrics mv = compare(out_fovea, golden_fovea);
+    Metrics pmf, pmv;
+    if (pair_ok) {
+      pmf = compare(pair_frame, golden_frame);
+      pmv = compare(pair_fovea, golden_fovea);
+    }
     const char* base = std::strrchr(fdir.c_str(), '/');
     base = base ? base + 1 : fdir.c_str();
     std::printf("%-24s frame(N=%4d) maxAbs=%.5f meanAbs=%.6f cos=%.7f %6.2fms | "
-                "fovea(N=%4d) maxAbs=%.5f meanAbs=%.6f cos=%.7f %6.2fms\n",
+                "fovea(N=%4d) maxAbs=%.5f meanAbs=%.6f cos=%.7f %6.2fms",
                 base, gh * gw, mf.max_abs, mf.mean_abs, mf.cosine, frame_ms,
                 fgh * fgw, mv.max_abs, mv.mean_abs, mv.cosine, fovea_ms);
+    if (pair_ok) {
+      std::printf(" | pair(maxAbs=%.5f/%.5f cos=%.7f/%.7f) %.2fms",
+                  pmf.max_abs, pmv.max_abs, pmf.cosine, pmv.cosine, pair_ms);
+    }
+    std::printf("\n");
     std::fflush(stdout);
 
-    for (const Metrics* m : {&mf, &mv}) {
+    for (const Metrics* m : {&mf, &mv, &pmf, &pmv}) {
       global_max_abs = std::max(global_max_abs, m->max_abs);
       global_mean_abs_sum += m->mean_abs;
       global_cos_min = std::min(global_cos_min, m->cosine);
@@ -418,10 +441,14 @@ int main(int argc, char** argv) {
     }
     const double max_abs_limit = int8_mode ? 0.60 : 0.03;
     const double cos_limit = int8_mode ? 0.9980 : 0.9999;
-    if (mf.max_abs > max_abs_limit || mv.max_abs > max_abs_limit || mf.cosine < cos_limit || mv.cosine < cos_limit) {
+    if (mf.max_abs > max_abs_limit || mv.max_abs > max_abs_limit || mf.cosine < cos_limit || mv.cosine < cos_limit ||
+        pmf.max_abs > max_abs_limit || pmv.max_abs > max_abs_limit ||
+        pmf.cosine < cos_limit || pmv.cosine < cos_limit) {
       ++failures;
       if (mf.max_abs > max_abs_limit) std::printf("  frame worst idx=%zu row=%zu col=%zu out=%.6f golden=%.6f\n", mf.max_idx, mf.max_idx/1024, mf.max_idx%1024, mf.max_a, mf.max_b);
       if (mv.max_abs > max_abs_limit) std::printf("  fovea worst idx=%zu row=%zu col=%zu out=%.6f golden=%.6f\n", mv.max_idx, mv.max_idx/1024, mv.max_idx%1024, mv.max_a, mv.max_b);
+      if (pair_ok && pmf.max_abs > max_abs_limit) std::printf("  pair-frame worst idx=%zu out=%.6f golden=%.6f\n", pmf.max_idx, pmf.max_a, pmf.max_b);
+      if (pair_ok && pmv.max_abs > max_abs_limit) std::printf("  pair-fovea worst idx=%zu out=%.6f golden=%.6f\n", pmv.max_idx, pmv.max_a, pmv.max_b);
     }
     if (bench_frame_patches.empty()) {
       bench_frame_patches = frame_patches;
@@ -478,6 +505,26 @@ int main(int argc, char** argv) {
                 std::get<3>(fs), std::get<0>(vs), std::get<1>(vs), std::get<1>(vs), std::get<2>(vs),
                 std::get<3>(vs), std::get<0>(fs) + std::get<0>(vs), std::get<1>(fs) + std::get<1>(vs),
                 std::get<2>(fs) + std::get<2>(vs), std::get<3>(fs) + std::get<3>(vs));
+
+    std::vector<float> out1, out2;
+    for (int i = 0; i < 2; ++i) {
+      if (!engine.encode_pair(bench_frame_patches.data(), bench_gh, bench_gw,
+                              bench_fovea_patches.data(), bench_fgh, bench_fgw, out1, out2, &err)) {
+        std::fprintf(stderr, "warmup pair failed: %s\n", err.c_str());
+        return 1;
+      }
+    }
+    std::vector<double> pt;
+    for (int i = 0; i < bench_iters; ++i) {
+      auto t0 = std::chrono::steady_clock::now();
+      engine.encode_pair(bench_frame_patches.data(), bench_gh, bench_gw,
+                         bench_fovea_patches.data(), bench_fgh, bench_fgw, out1, out2, &err);
+      auto t1 = std::chrono::steady_clock::now();
+      pt.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+    }
+    auto ps = stats(pt);
+    std::printf("PAIRBENCH iters=%d pair_mean=%.2fms pair_p50=%.2fms pair_p95=%.2fms pair_min=%.2fms\n",
+                bench_iters, std::get<0>(ps), std::get<1>(ps), std::get<2>(ps), std::get<3>(ps));
   }
 
   return failures == 0 ? 0 : 1;

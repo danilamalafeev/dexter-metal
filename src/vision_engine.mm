@@ -35,7 +35,7 @@ static inline float f16_bits_to_f32(uint16_t u) {
 }
 
 struct GemmParams {
-  uint32_t M, N, K, M_pad, flags, pad0, pad1, pad2;
+  uint32_t M, N, K, M_pad, flags, pos_split, pad1, pad2;
 };
 struct LnParams {
   uint32_t M, pad0;
@@ -54,7 +54,12 @@ struct RopeParams {
 struct AttnParams {
   uint32_t N, N_pad;
   float scale_log2e;
-  uint32_t pad0;
+  uint32_t tiles0;
+  uint32_t N2, N2_pad;
+  uint32_t pad0, pad1;
+};
+struct RopePairParams {
+  uint32_t N1, Np1, N2, Np2;
 };
 
 constexpr uint32_t kFlagBias = 1u;
@@ -62,8 +67,9 @@ constexpr uint32_t kFlagGeluTanh = 2u;
 constexpr uint32_t kFlagGeluErf = 4u;
 constexpr uint32_t kFlagPos = 8u;
 
-constexpr int kMaxNP = 2048;  // max padded patch count
-constexpr int kMaxMP = 512;   // max padded merged token count
+constexpr int kMaxNP = 3840;  // max concatenated padded patch/attention rows
+constexpr int kMaxMP = 1024;  // max padded merged token count
+constexpr int kAttnBQ = 64;   // must match VIT_ATTN_BQ in vision_ops.metal
 constexpr int kHidden = 768;
 constexpr int kHeads = 12;
 constexpr int kHeadDim = 64;
@@ -281,11 +287,14 @@ struct VisionEngine::Impl {
   id<MTLComputePipelineState> ps_residual = nil;
   id<MTLComputePipelineState> ps_rope = nil;
   id<MTLComputePipelineState> ps_rope_pair = nil;
+  id<MTLComputePipelineState> ps_rope_pair2 = nil;
   id<MTLComputePipelineState> ps_attn = nil;
   id<MTLComputePipelineState> ps_gemm_i8_bias = nil;
   id<MTLComputePipelineState> ps_gemm_i8_pos = nil;
   id<MTLComputePipelineState> ps_gemm_i8_tanh = nil;
   id<MTLComputePipelineState> ps_gemm_i8_erf = nil;
+  id<MTLComputePipelineState> ps_gemm_i8_res = nil;
+  id<MTLComputePipelineState> ps_gemm_i8_qkv_direct = nil;
   id<MTLComputePipelineState> ps_quant_i8 = nil;
   id<MTLComputePipelineState> ps_fwht_q = nil;
   id<MTLComputePipelineState> ps_ln_fwht = nil;
@@ -761,6 +770,7 @@ struct VisionEngine::Impl {
         return !(v.empty() || v == "0" || v == "false" || v == "off" || v == "no");
       };
       debug_blocks_ = truthy(std::getenv("DEXTER_DEBUG_BLOCKS"));
+
       if (const char* p = std::getenv("DEXTER_DEBUG_BLOCKS_OUT")) debug_out_path_ = p;
       if (const char* p = std::getenv("DEXTER_DEBUG_BLOCKS_ACT")) debug_act_path_ = p;
     }
@@ -785,12 +795,16 @@ struct VisionEngine::Impl {
     if (!(ps_residual = create_pipeline(lib, @"residual_add_f16", err))) return false;
     if (!(ps_rope = create_pipeline(lib, @"rope_layout_f16", err))) return false;
     if (!(ps_rope_pair = create_pipeline(lib, @"rope_layout_pair_f16", err))) return false;
+    if (!(ps_rope_pair2 = create_pipeline(lib, @"rope_layout_pair2_f16", err))) return false;
     if (!(ps_attn = create_pipeline(lib, @"vit_attn_f16", err))) return false;
     if (i8_enabled_) {
       if (!(ps_gemm_i8_bias = create_pipeline(lib, @"gemm_i8_bias", err))) return false;
       if (!(ps_gemm_i8_pos = create_pipeline(lib, @"gemm_i8_bias_pos", err))) return false;
       if (!(ps_gemm_i8_tanh = create_pipeline(lib, @"gemm_i8_gelu_tanh", err))) return false;
       if (!(ps_gemm_i8_erf = create_pipeline(lib, @"gemm_i8_gelu_erf", err))) return false;
+      if (!(ps_gemm_i8_res = create_pipeline(lib, @"gemm_i8_bias_res", err))) return false;
+      if (!(ps_gemm_i8_qkv_direct = create_pipeline(lib, @"gemm_i8_qkv_rope_direct", err)))
+        return false;
       if (!(ps_quant_i8 = create_pipeline(lib, @"quantize_row_i8", err))) return false;
       if (i8_fwht_) {
         if (!(ps_fwht_q = create_pipeline(lib, @"fwht_quant_256", err))) return false;
@@ -871,29 +885,61 @@ struct VisionEngine::Impl {
     weights_.unload();
     i8_sidecar_ = I8Sidecar();
 
+    bool all_qkv_i8 = i8_enabled_;
+    bool all_res_i8 = i8_enabled_ && i8_fwht_;
+    bool all_ln_fwht = i8_enabled_ && i8_fwht_ && !debug_blocks_;
+    for (int i = 0; i < 12; ++i) {
+      const bool qkv = (block_mask_[i] & kI8Qkv) != 0u;
+      const bool fc1 = (block_mask_[i] & kI8Fc1) != 0u;
+      all_qkv_i8 = all_qkv_i8 && qkv;
+      all_ln_fwht = all_ln_fwht && qkv && fc1;
+      all_res_i8 = all_res_i8 && ((block_mask_[i] & (kI8Proj | kI8Fc1 | kI8Fc2)) ==
+                                  (kI8Proj | kI8Fc1 | kI8Fc2));
+    }
+    const bool fused_qkv_avail = all_qkv_i8 && !debug_blocks_;
+    const bool fused_res_avail = all_res_i8 && !debug_blocks_;
+    const bool need_nrm_buf = !all_ln_fwht;
+
     patches_buf = make_shared(size_t(kMaxNP) * 1536 * 2);  // CPU memcpy input
     x_buf = make_private(size_t(kMaxNP) * kHidden * 2);
-    nrm_buf = make_private(size_t(kMaxNP) * kHidden * 2);
-    qkv_buf = make_private(size_t(kMaxNP) * kQkvDim * 2);
+    if (need_nrm_buf) nrm_buf = make_private(size_t(kMaxNP) * kHidden * 2);
+    if (!fused_qkv_avail) qkv_buf = make_private(size_t(kMaxNP) * kQkvDim * 2);
     q_buf = make_private(size_t(kHeads) * kMaxNP * kHeadDim * 2);
     k_buf = make_private(size_t(kHeads) * kMaxNP * kHeadDim * 2);
     v_buf = make_private(size_t(kHeads) * kMaxNP * kHeadDim * 2);
     attn_buf = make_private(size_t(kMaxNP) * kHidden * 2);
-    proj_buf = make_private(size_t(kMaxNP) * kHidden * 2);
+    if (!fused_res_avail) {
+      proj_buf = make_private(size_t(kMaxNP) * kHidden * 2);
+      mlp_out_buf = make_private(size_t(kMaxNP) * kHidden * 2);
+    }
     mlp_h_buf = make_private(size_t(kMaxNP) * kMlpHidden * 2);
-    mlp_out_buf = make_private(size_t(kMaxNP) * kHidden * 2);
     merger_in_buf = make_private(size_t(kMaxMP) * kMlpHidden * 2);
     merger_h_buf = make_private(size_t(kMaxMP) * kMlpHidden * 2);
     tokens_buf = make_shared(size_t(kMaxMP) * kOutHidden * 2);  // CPU output read
-    if (!patches_buf || !x_buf || !nrm_buf || !qkv_buf || !q_buf || !k_buf || !v_buf ||
-        !attn_buf || !proj_buf || !mlp_h_buf || !mlp_out_buf || !merger_in_buf ||
-        !merger_h_buf || !tokens_buf) {
+    if (!patches_buf || !x_buf || (need_nrm_buf && !nrm_buf) ||
+        (!fused_qkv_avail && !qkv_buf) || !q_buf || !k_buf || !v_buf ||
+        !attn_buf || (!fused_res_avail && (!proj_buf || !mlp_out_buf)) ||
+        !mlp_h_buf || !merger_in_buf || !merger_h_buf || !tokens_buf) {
       if (err) *err = "activation buffer allocation failed";
       return false;
     }
+    // Zero head-major Q/K/V once so padded rows stay finite (attention masks
+    // padded keys; fused QKV+RoPE epilogue writes only actual token rows).
+    {
+      id<MTLCommandBuffer> zcb = [queue commandBuffer];
+      id<MTLBlitCommandEncoder> blit = [zcb blitCommandEncoder];
+      [blit fillBuffer:q_buf range:NSMakeRange(0, q_buf.length) value:0];
+      [blit fillBuffer:k_buf range:NSMakeRange(0, k_buf.length) value:0];
+      [blit fillBuffer:v_buf range:NSMakeRange(0, v_buf.length) value:0];
+      [blit endEncoding];
+      [zcb commit];
+      [zcb waitUntilCompleted];
+    }
     if (i8_enabled_) {
-      patches_i8_buf = make_private(size_t(kMaxNP) * 1536);
-      patches_scale_buf = make_private(size_t(kMaxNP) * sizeof(float));
+      if (i8_patch_) {
+        patches_i8_buf = make_private(size_t(kMaxNP) * 1536);
+        patches_scale_buf = make_private(size_t(kMaxNP) * sizeof(float));
+      }
       nrm_i8_buf = make_private(size_t(kMaxNP) * kHidden);
       nrm_scale_buf = make_private(size_t(kMaxNP) * sizeof(float));
       attn_i8_buf = make_private(size_t(kMaxNP) * kHidden);
@@ -904,10 +950,10 @@ struct VisionEngine::Impl {
       merger_in_scale_buf = make_private(size_t(kMaxMP) * sizeof(float));
       merger_h_i8_buf = make_private(size_t(kMaxMP) * kMlpHidden);
       merger_h_scale_buf = make_private(size_t(kMaxMP) * sizeof(float));
-      if (!patches_i8_buf || !patches_scale_buf || !nrm_i8_buf || !nrm_scale_buf ||
-          !attn_i8_buf || !attn_scale_buf || !mlp_h_i8_buf || !mlp_h_scale_buf ||
-          !merger_in_i8_buf || !merger_in_scale_buf || !merger_h_i8_buf ||
-          !merger_h_scale_buf) {
+      if ((i8_patch_ && (!patches_i8_buf || !patches_scale_buf)) || !nrm_i8_buf ||
+          !nrm_scale_buf || !attn_i8_buf || !attn_scale_buf || !mlp_h_i8_buf ||
+          !mlp_h_scale_buf || !merger_in_i8_buf || !merger_in_scale_buf ||
+          !merger_h_i8_buf || !merger_h_scale_buf) {
         if (err) *err = "INT8 activation buffer allocation failed";
         return false;
       }
@@ -923,21 +969,14 @@ struct VisionEngine::Impl {
     return true;
   }
 
-  bool encode(const uint16_t* patches, int gh, int gw, std::vector<float>& out,
-              std::string* err) {
-    if (gh <= 0 || gw <= 0 || (gh & 1) || (gw & 1)) {
-      if (err) *err = "invalid patch grid";
-      return false;
-    }
-    const int N = gh * gw;
-    const int Np = (N + 127) / 128 * 128;
-    const int M = N / 4;
-    const int Mp = (M + 127) / 128 * 128;
-    if (Np > kMaxNP || Mp > kMaxMP) {
-      if (err) *err = "patch count exceeds preallocated buffers";
-      return false;
-    }
+  struct SegInfo {
+    const uint16_t* patches = nullptr;
+    int gh = 0, gw = 0;
+    int N = 0, Np = 0, M = 0;
+    GridTables gt;
+  };
 
+  bool get_grid(int gh, int gw, GridTables* out, std::string* err) {
     const int key = gh * 10000 + gw;
     auto it = grid_cache.find(key);
     if (it == grid_cache.end()) {
@@ -945,22 +984,57 @@ struct VisionEngine::Impl {
       if (!build_grid_tables(gh, gw, &g, err)) return false;
       it = grid_cache.find(key);
     }
-    const GridTables& gt = it->second;
+    *out = it->second;
+    return true;
+  }
 
-    std::memcpy(patches_buf.contents, patches, size_t(N) * 1536 * sizeof(uint16_t));
+  bool encode_impl(int nseg, SegInfo* segs, std::vector<float>** outs, std::string* err) {
+    int row_base[2] = {0, 0};
+    int mrow_base[2] = {0, 0};
+    int Ntot = 0, Nptot = 0, Mtot = 0;
+    for (int i = 0; i < nseg; ++i) {
+      SegInfo& sg = segs[i];
+      if (sg.gh <= 0 || sg.gw <= 0 || (sg.gh & 1) || (sg.gw & 1)) {
+        if (err) *err = "invalid patch grid";
+        return false;
+      }
+      sg.N = sg.gh * sg.gw;
+      sg.Np = (sg.N + 127) / 128 * 128;
+      sg.M = sg.N / 4;
+      row_base[i] = Ntot;
+      mrow_base[i] = Mtot;
+      Ntot += sg.N;
+      Nptot += sg.Np;
+      Mtot += sg.M;
+      if (!get_grid(sg.gh, sg.gw, &sg.gt, err)) return false;
+    }
+    const int Mp = (Mtot + 127) / 128 * 128;
+    if (Ntot > kMaxNP || Nptot > kMaxNP || Mtot > kMaxMP || Mp > kMaxMP) {
+      if (err) *err = "patch count exceeds preallocated buffers";
+      return false;
+    }
+
+    for (int i = 0; i < nseg; ++i) {
+      std::memcpy(static_cast<uint8_t*>(patches_buf.contents) +
+                      size_t(row_base[i]) * 1536 * sizeof(uint16_t),
+                  segs[i].patches, size_t(segs[i].N) * 1536 * sizeof(uint16_t));
+    }
+    const GridTables* g0 = &segs[0].gt;
+    const GridTables* g1 = &segs[nseg > 1 ? 1 : 0].gt;
 
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
     auto bind_gemm = [&](id<MTLBuffer> A, id<MTLBuffer> B, id<MTLBuffer> bias,
-                         id<MTLBuffer> pos, id<MTLBuffer> C, uint32_t m, uint32_t n,
-                         uint32_t k, uint32_t flags) {
+                         id<MTLBuffer> pos, id<MTLBuffer> pos2, uint32_t pos_split,
+                         id<MTLBuffer> C, uint32_t m, uint32_t n, uint32_t k, uint32_t flags) {
       GemmParams p{};
       p.M = m;
       p.N = n;
       p.K = k;
       p.M_pad = (m + 63u) / 64u * 64u;
       p.flags = flags;
+      p.pos_split = pos_split;
       [enc setComputePipelineState:ps_gemm];
       [enc setBuffer:A offset:0 atIndex:0];
       [enc setBuffer:B offset:0 atIndex:1];
@@ -968,6 +1042,7 @@ struct VisionEngine::Impl {
       [enc setBuffer:pos ? pos : A offset:0 atIndex:3];
       [enc setBuffer:C offset:0 atIndex:4];
       [enc setBytes:&p length:sizeof(p) atIndex:5];
+      [enc setBuffer:pos2 ? pos2 : (pos ? pos : A) offset:0 atIndex:6];
       [enc dispatchThreadgroups:MTLSizeMake((n + 127u) / 128u, (m + 63u) / 64u, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     };
@@ -1036,7 +1111,7 @@ struct VisionEngine::Impl {
       [enc setBuffer:yscale offset:0 atIndex:4];
       [enc setBytes:&p length:sizeof(p) atIndex:5];
       [enc dispatchThreadgroups:MTLSizeMake(m, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          threadsPerThreadgroup:MTLSizeMake(96, 1, 1)];
     };
     auto bind_ln_res_fwht = [&](id<MTLBuffer> xb, id<MTLBuffer> rb, id<MTLBuffer> wb,
                                 id<MTLBuffer> bb, id<MTLBuffer> yq, id<MTLBuffer> yscale,
@@ -1071,14 +1146,16 @@ struct VisionEngine::Impl {
     };
 
     auto bind_gemm_i8 = [&](id<MTLBuffer> aq, const I8W& w, id<MTLBuffer> xscale,
-                            id<MTLBuffer> bias, id<MTLBuffer> pos, id<MTLBuffer> c, uint32_t m,
-                            uint32_t n, uint32_t k, uint32_t flags) {
+                            id<MTLBuffer> bias, id<MTLBuffer> pos, id<MTLBuffer> pos2,
+                            uint32_t pos_split, id<MTLBuffer> c, uint32_t m, uint32_t n,
+                            uint32_t k, uint32_t flags) {
       GemmParams p{};
       p.M = m;
       p.N = n;
       p.K = k;
       p.M_pad = (m + 63u) / 64u * 64u;
       p.flags = flags;
+      p.pos_split = pos_split;
       id<MTLComputePipelineState> ps = ps_gemm_i8_bias;
       if ((flags & kFlagGeluTanh) != 0u) ps = ps_gemm_i8_tanh;
       else if ((flags & kFlagGeluErf) != 0u) ps = ps_gemm_i8_erf;
@@ -1092,6 +1169,58 @@ struct VisionEngine::Impl {
       [enc setBuffer:pos ? pos : aq offset:0 atIndex:5];
       [enc setBuffer:c offset:0 atIndex:6];
       [enc setBytes:&p length:sizeof(p) atIndex:7];
+      [enc setBuffer:pos2 ? pos2 : (pos ? pos : aq) offset:0 atIndex:8];
+      [enc dispatchThreadgroups:MTLSizeMake((n + 127u) / 128u, (m + 63u) / 64u, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    };
+
+    auto bind_gemm_i8_res = [&](id<MTLBuffer> aq, const I8W& w, id<MTLBuffer> xscale,
+                                id<MTLBuffer> bias, id<MTLBuffer> x, uint32_t m, uint32_t n,
+                                uint32_t k) {
+      GemmParams p{};
+      p.M = m;
+      p.N = n;
+      p.K = k;
+      p.M_pad = (m + 63u) / 64u * 64u;
+      p.flags = kFlagBias;
+      [enc setComputePipelineState:ps_gemm_i8_res];
+      [enc setBuffer:aq offset:0 atIndex:0];
+      [enc setBuffer:w.w offset:0 atIndex:1];
+      [enc setBuffer:w.scale offset:0 atIndex:2];
+      [enc setBuffer:xscale offset:0 atIndex:3];
+      [enc setBuffer:bias offset:0 atIndex:4];
+      [enc setBuffer:x offset:0 atIndex:5];
+      [enc setBytes:&p length:sizeof(p) atIndex:6];
+      [enc dispatchThreadgroups:MTLSizeMake((n + 127u) / 128u, (m + 63u) / 64u, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    };
+
+    auto bind_gemm_i8_qkv_rope = [&](id<MTLBuffer> aq, const I8W& w, id<MTLBuffer> xscale,
+                                     id<MTLBuffer> bias, uint32_t m, uint32_t n, uint32_t k,
+                                     uint32_t pos_split, uint32_t np1, uint32_t np2) {
+      GemmParams p{};
+      p.M = m;
+      p.N = n;
+      p.K = k;
+      p.M_pad = (m + 63u) / 64u * 64u;
+      p.flags = kFlagBias;
+      p.pos_split = pos_split;
+      p.pad1 = np1;
+      p.pad2 = np2;
+      [enc setComputePipelineState:ps_gemm_i8_qkv_direct];
+      [enc setBuffer:aq offset:0 atIndex:0];
+      [enc setBuffer:w.w offset:0 atIndex:1];
+      [enc setBuffer:w.scale offset:0 atIndex:2];
+      [enc setBuffer:xscale offset:0 atIndex:3];
+      [enc setBuffer:bias offset:0 atIndex:4];
+      [enc setBuffer:q_buf offset:0 atIndex:5];
+      [enc setBuffer:k_buf offset:0 atIndex:6];
+      [enc setBuffer:v_buf offset:0 atIndex:7];
+      [enc setBuffer:g0->cos offset:0 atIndex:8];
+      [enc setBuffer:g0->sin offset:0 atIndex:9];
+      [enc setBuffer:g1->cos offset:0 atIndex:10];
+      [enc setBuffer:g1->sin offset:0 atIndex:11];
+      [enc setBytes:&p length:sizeof(p) atIndex:12];
       [enc dispatchThreadgroups:MTLSizeMake((n + 127u) / 128u, (m + 63u) / 64u, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     };
@@ -1176,7 +1305,7 @@ struct VisionEngine::Impl {
       if (!debug_blocks_) return;
       struct VisionDebugStatsParams { int rows; int dim; } p{int(rows), dim};
       const size_t off =
-          (static_cast<size_t>(bi * 4 + slot) * static_cast<size_t>(N) * 2u) * sizeof(float);
+          (static_cast<size_t>(bi * 4 + slot) * static_cast<size_t>(Ntot) * 2u) * sizeof(float);
       [enc setComputePipelineState:ps_dbg_stats];
       [enc setBuffer:srcb offset:0 atIndex:0];
       [enc setBuffer:dbg_stats_buf offset:off atIndex:1];
@@ -1197,17 +1326,21 @@ struct VisionEngine::Impl {
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     };
 
-    // 1) patch_embed: [N,1536] * [768,1536]^T + bias + interpolated pos embed.
+    const uint32_t N = uint32_t(Ntot);
+    const uint32_t M = uint32_t(Mtot);
+    // 1) patch_embed: [Ntot,1536] * [768,1536]^T + bias + per-segment pos embed.
     if (i8_enabled_ && i8_patch_) {
-      bind_quant(patches_buf, patches_i8_buf, patches_scale_buf, uint32_t(N), 1536);
-      bind_gemm_i8(patches_i8_buf, patch_i8, patches_scale_buf, patch_b, gt.pos, x_buf,
-                   uint32_t(N), kHidden, 1536, kFlagBias | kFlagPos);
+      bind_quant(patches_buf, patches_i8_buf, patches_scale_buf, N, 1536);
+      bind_gemm_i8(patches_i8_buf, patch_i8, patches_scale_buf, patch_b, g0->pos, g1->pos,
+                   uint32_t(segs[0].N), x_buf, N, kHidden, 1536, kFlagBias | kFlagPos);
     } else {
-      bind_gemm(patches_buf, patch_w, patch_b, gt.pos, x_buf, uint32_t(N), kHidden, 1536,
-                kFlagBias | kFlagPos);
+      bind_gemm(patches_buf, patch_w, patch_b, g0->pos, g1->pos, uint32_t(segs[0].N), x_buf,
+                N, kHidden, 1536, kFlagBias | kFlagPos);
     }
     const float scale_log2e = 0.125f * 1.4426950408889634f;  // scale=1/8
     bool pending_mlp_res = false;
+    const uint32_t tile_off[2] = {0u, uint32_t((segs[0].N + kAttnBQ - 1) / kAttnBQ)};
+    const uint32_t tiles1 = nseg > 1 ? uint32_t((segs[1].N + kAttnBQ - 1) / kAttnBQ) : 0u;
     for (int bi = 0; bi < 12; ++bi) {
       const BlockW& bw = blocks[bi];
       const uint32_t mask = i8_enabled_ ? block_mask_[bi] : 0u;
@@ -1215,114 +1348,142 @@ struct VisionEngine::Impl {
       const bool proj_i8 = (mask & kI8Proj) != 0u;
       const bool fc1_i8 = (mask & kI8Fc1) != 0u;
       const bool fc2_i8 = (mask & kI8Fc2) != 0u;
+      const bool fuse_res = i8_enabled_ && i8_fwht_ && !debug_blocks_ && proj_i8 && fc1_i8 &&
+                            fc2_i8;
 
       // norm1 -> nrm (+ symmetric INT8 quant when qkv is INT8). When the
       // previous block left a pending MLP residual, fold x += mlp_out into
       // this LayerNorm kernel (saves a residual pass over x_buf).
+      const bool fuse_qkv_rope = qkv_i8 && !debug_blocks_;
       if (qkv_i8) {
         if (i8_fwht_ && !debug_blocks_) {
           if (pending_mlp_res) {
             bind_ln_res_fwht(x_buf, mlp_out_buf, bw.ln1_w, bw.ln1_b, nrm_i8_buf,
-                             nrm_scale_buf, uint32_t(N));
+                             nrm_scale_buf, N);
             pending_mlp_res = false;
           } else {
-            bind_ln_fwht(x_buf, bw.ln1_w, bw.ln1_b, nrm_i8_buf, nrm_scale_buf, uint32_t(N));
+            bind_ln_fwht(x_buf, bw.ln1_w, bw.ln1_b, nrm_i8_buf, nrm_scale_buf, N);
           }
         } else if (pending_mlp_res) {
           bind_ln_i8_res(x_buf, mlp_out_buf, bw.ln1_w, bw.ln1_b, nrm_buf, nrm_i8_buf,
-                         nrm_scale_buf, uint32_t(N));
+                         nrm_scale_buf, N);
           pending_mlp_res = false;
         } else {
-          bind_ln_i8(x_buf, bw.ln1_w, bw.ln1_b, nrm_buf, nrm_i8_buf, nrm_scale_buf,
-                     uint32_t(N));
+          bind_ln_i8(x_buf, bw.ln1_w, bw.ln1_b, nrm_buf, nrm_i8_buf, nrm_scale_buf, N);
         }
-        bind_gemm_i8(nrm_i8_buf, bw.qkv_i8, nrm_scale_buf, bw.qkv_b, nil, qkv_buf,
-                     uint32_t(N), kQkvDim, kHidden, kFlagBias);
+        if (fuse_qkv_rope) {
+          bind_gemm_i8_qkv_rope(nrm_i8_buf, bw.qkv_i8, nrm_scale_buf, bw.qkv_b, N, kQkvDim,
+                                kHidden, uint32_t(segs[0].N), uint32_t(segs[0].Np),
+                                nseg > 1 ? uint32_t(segs[1].Np) : 0u);
+        } else {
+          bind_gemm_i8(nrm_i8_buf, bw.qkv_i8, nrm_scale_buf, bw.qkv_b, nil, nil, N, qkv_buf,
+                       N, kQkvDim, kHidden, kFlagBias);
+        }
       } else {
         if (pending_mlp_res) {
-          bind_residual(x_buf, mlp_out_buf, x_buf, uint32_t(N));
+          bind_residual(x_buf, mlp_out_buf, x_buf, N);
           pending_mlp_res = false;
         }
-        bind_ln(false, x_buf, bw.ln1_w, bw.ln1_b, nrm_buf, uint32_t(N));
-        bind_gemm(nrm_buf, bw.qkv_w, bw.qkv_b, nil, qkv_buf, uint32_t(N), kQkvDim, kHidden,
+        bind_ln(false, x_buf, bw.ln1_w, bw.ln1_b, nrm_buf, N);
+        bind_gemm(nrm_buf, bw.qkv_w, bw.qkv_b, nil, nil, N, qkv_buf, N, kQkvDim, kHidden,
                   kFlagBias);
       }
-      dbg_stats(bi, 0, nrm_buf, kHidden, uint32_t(N));
-      // RoPE + head layout -> Q, K, V (paired d/d+32 kernel)
-      {
-        RopeParams p{};
-        p.N = uint32_t(N);
-        p.N_pad = uint32_t(Np);
-        const uint32_t total = uint32_t(kHeads * Np * (kHeadDim / 2));
-        [enc setComputePipelineState:ps_rope_pair];
+      dbg_stats(bi, 0, nrm_buf, kHidden, N);
+      // RoPE + head layout -> Q, K, V (paired d/d+32 two-segment kernel).
+      if (!fuse_qkv_rope) {
+        RopePairParams p{};
+        p.N1 = uint32_t(segs[0].N);
+        p.Np1 = uint32_t(segs[0].Np);
+        p.N2 = nseg > 1 ? uint32_t(segs[1].N) : 0u;
+        p.Np2 = nseg > 1 ? uint32_t(segs[1].Np) : 0u;
+        const uint32_t total = uint32_t(kHeads * (p.Np1 + p.Np2) * (kHeadDim / 2));
+        [enc setComputePipelineState:ps_rope_pair2];
         [enc setBuffer:qkv_buf offset:0 atIndex:0];
-        [enc setBuffer:gt.cos offset:0 atIndex:1];
-        [enc setBuffer:gt.sin offset:0 atIndex:2];
-        [enc setBuffer:q_buf offset:0 atIndex:3];
-        [enc setBuffer:k_buf offset:0 atIndex:4];
-        [enc setBuffer:v_buf offset:0 atIndex:5];
-        [enc setBytes:&p length:sizeof(p) atIndex:6];
+        [enc setBuffer:g0->cos offset:0 atIndex:1];
+        [enc setBuffer:g0->sin offset:0 atIndex:2];
+        [enc setBuffer:g1->cos offset:0 atIndex:3];
+        [enc setBuffer:g1->sin offset:0 atIndex:4];
+        [enc setBuffer:q_buf offset:0 atIndex:5];
+        [enc setBuffer:k_buf offset:0 atIndex:6];
+        [enc setBuffer:v_buf offset:0 atIndex:7];
+        [enc setBytes:&p length:sizeof(p) atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake((total + 255u) / 256u, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       }
       // fused FlashAttention -> attn_buf (FP16/mixed precision unchanged)
       {
         AttnParams p{};
-        p.N = uint32_t(N);
-        p.N_pad = uint32_t(Np);
+        p.N = uint32_t(segs[0].N);
+        p.N_pad = uint32_t(segs[0].Np);
         p.scale_log2e = scale_log2e;
+        p.tiles0 = tile_off[1];
+        p.N2 = nseg > 1 ? uint32_t(segs[1].N) : 0u;
+        p.N2_pad = nseg > 1 ? uint32_t(segs[1].Np) : 0u;
         [enc setComputePipelineState:ps_attn];
         [enc setBuffer:q_buf offset:0 atIndex:0];
         [enc setBuffer:k_buf offset:0 atIndex:1];
         [enc setBuffer:v_buf offset:0 atIndex:2];
         [enc setBuffer:attn_buf offset:0 atIndex:3];
         [enc setBytes:&p length:sizeof(p) atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake((N + 31) / 32, kHeads, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(p.tiles0 + tiles1, kHeads, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       }
-      dbg_stats(bi, 1, attn_buf, kHidden, uint32_t(N));
+      dbg_stats(bi, 1, attn_buf, kHidden, N);
       // attn proj GEMM -> proj_buf (quantize attention output first if INT8)
       if (proj_i8) {
-        bind_quant(attn_buf, attn_i8_buf, attn_scale_buf, uint32_t(N), kHidden);
-        bind_gemm_i8(attn_i8_buf, bw.proj_i8, attn_scale_buf, bw.proj_b, nil, proj_buf,
-                     uint32_t(N), kHidden, kHidden, kFlagBias);
+        bind_quant(attn_buf, attn_i8_buf, attn_scale_buf, N, kHidden);
+        if (fuse_res) {
+          bind_gemm_i8_res(attn_i8_buf, bw.proj_i8, attn_scale_buf, bw.proj_b, x_buf, N,
+                           kHidden, kHidden);
+        } else {
+          bind_gemm_i8(attn_i8_buf, bw.proj_i8, attn_scale_buf, bw.proj_b, nil, nil, N, proj_buf,
+                       N, kHidden, kHidden, kFlagBias);
+        }
       } else {
-        bind_gemm(attn_buf, bw.proj_w, bw.proj_b, nil, proj_buf, uint32_t(N), kHidden, kHidden,
+        bind_gemm(attn_buf, bw.proj_w, bw.proj_b, nil, nil, N, proj_buf, N, kHidden, kHidden,
                   kFlagBias);
       }
       // norm2 fused with residual x += proj (+ INT8 quant when fc1 is INT8)
       if (fc1_i8) {
-        if (i8_fwht_ && !debug_blocks_) {
-          bind_ln_res_fwht(x_buf, proj_buf, bw.ln2_w, bw.ln2_b, nrm_i8_buf, nrm_scale_buf,
-                           uint32_t(N));
+        if (fuse_res) {
+          bind_ln_fwht(x_buf, bw.ln2_w, bw.ln2_b, nrm_i8_buf, nrm_scale_buf, N);
+        } else if (i8_fwht_ && !debug_blocks_) {
+          bind_ln_res_fwht(x_buf, proj_buf, bw.ln2_w, bw.ln2_b, nrm_i8_buf, nrm_scale_buf, N);
         } else {
           bind_ln_i8_res(x_buf, proj_buf, bw.ln2_w, bw.ln2_b, nrm_buf, nrm_i8_buf,
-                         nrm_scale_buf, uint32_t(N));
+                         nrm_scale_buf, N);
         }
-        bind_gemm_i8(nrm_i8_buf, bw.fc1_i8, nrm_scale_buf, bw.fc1_b, nil, mlp_h_buf,
-                     uint32_t(N), kMlpHidden, kHidden, kFlagBias | kFlagGeluTanh);
+        bind_gemm_i8(nrm_i8_buf, bw.fc1_i8, nrm_scale_buf, bw.fc1_b, nil, nil, N, mlp_h_buf,
+                     N, kMlpHidden, kHidden, kFlagBias | kFlagGeluTanh);
       } else {
-        bind_residual(x_buf, proj_buf, x_buf, uint32_t(N));
-        bind_ln(false, x_buf, bw.ln2_w, bw.ln2_b, nrm_buf, uint32_t(N));
-        bind_gemm(nrm_buf, bw.fc1_w, bw.fc1_b, nil, mlp_h_buf, uint32_t(N), kMlpHidden, kHidden,
+        bind_residual(x_buf, proj_buf, x_buf, N);
+        bind_ln(false, x_buf, bw.ln2_w, bw.ln2_b, nrm_buf, N);
+        bind_gemm(nrm_buf, bw.fc1_w, bw.fc1_b, nil, nil, N, mlp_h_buf, N, kMlpHidden, kHidden,
                   kFlagBias | kFlagGeluTanh);
       }
-      dbg_stats(bi, 2, nrm_buf, kHidden, uint32_t(N));
-      dbg_stats(bi, 3, mlp_h_buf, kMlpHidden, uint32_t(N));
+      dbg_stats(bi, 2, nrm_buf, kHidden, N);
+      dbg_stats(bi, 3, mlp_h_buf, kMlpHidden, N);
       // mlp fc2 -> mlp_out_buf (GELU(tanh) output quantized row-wise when fc2 is INT8)
       if (fc2_i8) {
-        bind_quant(mlp_h_buf, mlp_h_i8_buf, mlp_h_scale_buf, uint32_t(N), kMlpHidden);
-        bind_gemm_i8(mlp_h_i8_buf, bw.fc2_i8, mlp_h_scale_buf, bw.fc2_b, nil, mlp_out_buf,
-                     uint32_t(N), kHidden, kMlpHidden, kFlagBias);
+        bind_quant(mlp_h_buf, mlp_h_i8_buf, mlp_h_scale_buf, N, kMlpHidden);
+        if (fuse_res) {
+          bind_gemm_i8_res(mlp_h_i8_buf, bw.fc2_i8, mlp_h_scale_buf, bw.fc2_b, x_buf, N,
+                           kHidden, kMlpHidden);
+        } else {
+          bind_gemm_i8(mlp_h_i8_buf, bw.fc2_i8, mlp_h_scale_buf, bw.fc2_b, nil, nil, N,
+                       mlp_out_buf, N, kHidden, kMlpHidden, kFlagBias);
+        }
       } else {
-        bind_gemm(mlp_h_buf, bw.fc2_w, bw.fc2_b, nil, mlp_out_buf, uint32_t(N), kHidden,
+        bind_gemm(mlp_h_buf, bw.fc2_w, bw.fc2_b, nil, nil, N, mlp_out_buf, N, kHidden,
                   kMlpHidden, kFlagBias);
       }
       // residual x += mlp_out is deferred and fused into the next LayerNorm
       if (debug_blocks_) {
-        bind_residual(x_buf, mlp_out_buf, x_buf, uint32_t(N));
+        bind_residual(x_buf, mlp_out_buf, x_buf, N);
         pending_mlp_res = false;
-        dbg_copy_x(bi, uint32_t(N));
+        dbg_copy_x(bi, N);
+      } else if (fuse_res) {
+        pending_mlp_res = false;
       } else {
         pending_mlp_res = true;
       }
@@ -1331,24 +1492,22 @@ struct VisionEngine::Impl {
     // merger: LayerNorm(768) -> pack4 [M,3072] -> fc1(3072->3072)+erf GELU -> fc2(3072->1024)
     if (i8_enabled_ && i8_merger_) {
       bind_ln_pack4_i8(x_buf, merger_norm_w, merger_norm_b, merger_in_buf, merger_in_i8_buf,
-                       merger_in_scale_buf, uint32_t(M),
-                       pending_mlp_res ? mlp_out_buf : nil);
+                       merger_in_scale_buf, M, pending_mlp_res ? mlp_out_buf : nil);
       pending_mlp_res = false;
-      bind_gemm_i8(merger_in_i8_buf, merger_fc1_i8, merger_in_scale_buf, merger_fc1_b, nil,
-                   merger_h_buf, uint32_t(M), kMlpHidden, kMlpHidden,
-                   kFlagBias | kFlagGeluErf);
-      bind_quant(merger_h_buf, merger_h_i8_buf, merger_h_scale_buf, uint32_t(M), kMlpHidden);
-      bind_gemm_i8(merger_h_i8_buf, merger_fc2_i8, merger_h_scale_buf, merger_fc2_b, nil,
-                   tokens_buf, uint32_t(M), kOutHidden, kMlpHidden, kFlagBias);
+      bind_gemm_i8(merger_in_i8_buf, merger_fc1_i8, merger_in_scale_buf, merger_fc1_b, nil, nil,
+                   M, merger_h_buf, M, kMlpHidden, kMlpHidden, kFlagBias | kFlagGeluErf);
+      bind_quant(merger_h_buf, merger_h_i8_buf, merger_h_scale_buf, M, kMlpHidden);
+      bind_gemm_i8(merger_h_i8_buf, merger_fc2_i8, merger_h_scale_buf, merger_fc2_b, nil, nil,
+                   M, tokens_buf, M, kOutHidden, kMlpHidden, kFlagBias);
     } else {
       if (pending_mlp_res) {
-        bind_residual(x_buf, mlp_out_buf, x_buf, uint32_t(N));
+        bind_residual(x_buf, mlp_out_buf, x_buf, N);
         pending_mlp_res = false;
       }
-      bind_ln(true, x_buf, merger_norm_w, merger_norm_b, merger_in_buf, uint32_t(N));
-      bind_gemm(merger_in_buf, merger_fc1_w, merger_fc1_b, nil, merger_h_buf, uint32_t(M),
+      bind_ln(true, x_buf, merger_norm_w, merger_norm_b, merger_in_buf, N);
+      bind_gemm(merger_in_buf, merger_fc1_w, merger_fc1_b, nil, nil, N, merger_h_buf, M,
                 kMlpHidden, kMlpHidden, kFlagBias | kFlagGeluErf);
-      bind_gemm(merger_h_buf, merger_fc2_w, merger_fc2_b, nil, tokens_buf, uint32_t(M),
+      bind_gemm(merger_h_buf, merger_fc2_w, merger_fc2_b, nil, nil, N, tokens_buf, M,
                 kOutHidden, kMlpHidden, kFlagBias);
     }
 
@@ -1362,11 +1521,16 @@ struct VisionEngine::Impl {
       return false;
     }
 
-    out.resize(size_t(M) * kOutHidden);
     const _Float16* tok = static_cast<const _Float16*>(tokens_buf.contents);
-    const size_t nout = out.size();
-    float* dst = out.data();
-    for (size_t i = 0; i < nout; ++i) dst[i] = static_cast<float>(tok[i]);
+    for (int i = 0; i < nseg; ++i) {
+      const int Mi = segs[i].M;
+      std::vector<float>& out = *outs[i];
+      out.resize(size_t(Mi) * kOutHidden);
+      const _Float16* src = tok + size_t(mrow_base[i]) * kOutHidden;
+      float* dst = out.data();
+      const size_t nout = out.size();
+      for (size_t k = 0; k < nout; ++k) dst[k] = static_cast<float>(src[k]);
+    }
 
     if (debug_blocks_) {
       const int slot_dims[4] = {kHidden, kHidden, kHidden, kMlpHidden};
@@ -1377,11 +1541,11 @@ struct VisionEngine::Impl {
       if (af) std::fprintf(af, "layer,slot,rows,dim,max_ratio,mean_ratio,p95_ratio,max_abs,mean_rms\n");
       for (int bi = 0; bi < 12; ++bi) {
         for (int sl = 0; sl < 4; ++sl) {
-          const float* sp = st + (static_cast<size_t>(bi * 4 + sl) * static_cast<size_t>(N) * 2u);
+          const float* sp = st + (static_cast<size_t>(bi * 4 + sl) * static_cast<size_t>(Ntot) * 2u);
           std::vector<double> ratios;
-          ratios.reserve(N);
+          ratios.reserve(Ntot);
           double max_ratio = 0.0, mean_ratio = 0.0, max_abs = 0.0, mean_rms = 0.0;
-          for (int row = 0; row < N; ++row) {
+          for (int row = 0; row < Ntot; ++row) {
             const double mx = sp[static_cast<size_t>(row) * 2u];
             const double rms = sp[static_cast<size_t>(row) * 2u + 1u];
             const double r = rms > 1e-12 ? mx / rms : 0.0;
@@ -1391,18 +1555,18 @@ struct VisionEngine::Impl {
             max_abs = std::max(max_abs, mx);
             mean_rms += rms;
           }
-          mean_ratio /= N;
-          mean_rms /= N;
+          mean_ratio /= Ntot;
+          mean_rms /= Ntot;
           std::sort(ratios.begin(), ratios.end());
           const double p95 = ratios[std::min(ratios.size() - 1,
                                              static_cast<size_t>(0.95 * ratios.size()))];
           std::printf(
               "VDBG block=%d slot=%s dim=%d rows=%d max_ratio=%.3f mean_ratio=%.3f "
               "p95_ratio=%.3f max_abs=%.4f mean_rms=%.4f\n",
-              bi, slot_names[sl], slot_dims[sl], N, max_ratio, mean_ratio, p95, max_abs,
+              bi, slot_names[sl], slot_dims[sl], Ntot, max_ratio, mean_ratio, p95, max_abs,
               mean_rms);
           if (af) {
-            std::fprintf(af, "%d,%s,%d,%d,%.4f,%.4f,%.4f,%.5f,%.5f\n", bi, slot_names[sl], N,
+            std::fprintf(af, "%d,%s,%d,%d,%.4f,%.4f,%.4f,%.5f,%.5f\n", bi, slot_names[sl], Ntot,
                          slot_dims[sl], max_ratio, mean_ratio, p95, max_abs, mean_rms);
           }
         }
@@ -1413,13 +1577,50 @@ struct VisionEngine::Impl {
       FILE* xf = std::fopen(xpath.c_str(), "wb");
       if (xf) {
         std::fwrite(dbg_x_buf.contents, 1,
-                    static_cast<size_t>(12) * static_cast<size_t>(N) * kHidden * 2u, xf);
+                    static_cast<size_t>(12) * static_cast<size_t>(Ntot) * kHidden * 2u, xf);
         std::fclose(xf);
       } else {
         std::fprintf(stderr, "[vision] debug: cannot write %s\n", xpath.c_str());
       }
     }
     return true;
+  }
+
+  bool encode(const uint16_t* patches, int gh, int gw, std::vector<float>& out,
+              std::string* err) {
+    SegInfo seg;
+    seg.patches = patches;
+    seg.gh = gh;
+    seg.gw = gw;
+    std::vector<float>* outs[1] = {&out};
+    return encode_impl(1, &seg, outs, err);
+  }
+
+  bool encode_pair(const uint16_t* p1, int gh1, int gw1, const uint16_t* p2, int gh2, int gw2,
+                   std::vector<float>& out1, std::vector<float>& out2, std::string* err) {
+    if (debug_blocks_) {
+      if (!encode(p1, gh1, gw1, out1, err)) return false;
+      return encode(p2, gh2, gw2, out2, err);
+    }
+    SegInfo segs[2];
+    segs[0].patches = p1;
+    segs[0].gh = gh1;
+    segs[0].gw = gw1;
+    segs[1].patches = p2;
+    segs[1].gh = gh2;
+    segs[1].gw = gw2;
+    std::vector<float>* outs[2] = {&out1, &out2};
+    const int n1 = gh1 > 0 && gw1 > 0 ? gh1 * gw1 : 0;
+    const int n2 = gh2 > 0 && gw2 > 0 ? gh2 * gw2 : 0;
+    const int np1 = (n1 + 127) / 128 * 128;
+    const int np2 = (n2 + 127) / 128 * 128;
+    if (n1 <= 0 || n2 <= 0 || (gh1 & 1) || (gw1 & 1) || (gh2 & 1) || (gw2 & 1) ||
+        n1 + n2 > kMaxNP || np1 + np2 > kMaxNP || (n1 + n2) / 4 > kMaxMP) {
+      // Fall back to two sequential encodes when the combined pair does not fit.
+      if (!encode(p1, gh1, gw1, out1, err)) return false;
+      return encode(p2, gh2, gw2, out2, err);
+    }
+    return encode_impl(2, segs, outs, err);
   }
 };
 
@@ -1448,6 +1649,17 @@ bool VisionEngine::encode(const uint16_t* patches, int gh, int gw, std::vector<f
     return false;
   }
   return impl_->encode(patches, gh, gw, out, err);
+}
+
+bool VisionEngine::encode_pair(const uint16_t* patches1, int gh1, int gw1,
+                               const uint16_t* patches2, int gh2, int gw2,
+                               std::vector<float>& out1, std::vector<float>& out2,
+                               std::string* err) {
+  if (!impl_) {
+    if (err) *err = "VisionEngine not initialized";
+    return false;
+  }
+  return impl_->encode_pair(patches1, gh1, gw1, patches2, gh2, gw2, out1, out2, err);
 }
 
 }  // namespace dexter

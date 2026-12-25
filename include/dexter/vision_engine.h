@@ -21,6 +21,13 @@ class VisionEngine {
   // out: [ (gh/2)*(gw/2), 1024 ] float32 token values (the fp16 ViT output cast to float).
   bool encode(const uint16_t* patches, int gh, int gw, std::vector<float>& out, std::string* err);
 
+  // Batched two-image encode (e.g. frame + fovea) in one Metal command buffer:
+  // linear GEMMs/norms/FWHT/quant run over concatenated token rows while RoPE
+  // and non-causal attention run per-image segments. Outputs match encode().
+  bool encode_pair(const uint16_t* patches1, int gh1, int gw1,
+                   const uint16_t* patches2, int gh2, int gw2,
+                   std::vector<float>& out1, std::vector<float>& out2, std::string* err);
+
  private:
   struct Impl;
   Impl* impl_ = nullptr;
