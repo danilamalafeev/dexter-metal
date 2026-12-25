@@ -34,18 +34,19 @@ cmake --build build -j8
 
 ## Running / parity toggles (Phase 2 final)
 
-Default build is parity-clean optimized FP16 (prep 1.49 ms, ViT 41.7 ms, language 82.4 ms,
-heads 1.6 ms; server step p50 ~127.4 ms, peak RSS ~3.43 GB):
+Default build is the FWHT-rotated hybrid W8A8 MPP engine (parity-clean, strict gate PASS):
+client step p50/p95 87.0/95.0 ms, 500-step 85.4/86.0 ms, peak RSS ~1.53 GB, golden 19/19
+(pointer max 0.64 px), WS replay 8/8 (0.23 px). It auto-enables when the rotated sidecars exist
+in the weights dir (`weights_i8_lang.bin` quant_mode=3, `weights_i8_vision.bin` fwht_block=256),
+regenerated with `scripts/convert_int8_lang.py` and `scripts/convert_int8_vision.py`:
 
 ```
 DEXTER_SERVER_URL=ws://127.0.0.1:8765/ws ./build/dexter-server \
   --host 127.0.0.1 --port 8765 --weights-dir models/dexter-1-0.8b --keep-running
 ```
 
-W8A8 INT8 MPP engines are implemented and opt-in only (strict parity gate: they pass 19/19
-golden fixtures but flip near-tie pointer candidates on the recorded WS trace; see
-`.research/DEAD_ENDS.md`). Sidecars are generated with `scripts/convert_int8_lang.py` and
-`scripts/convert_int8_vision.py`; enable with `DEXTER_LANG_INT8=1 DEXTER_VISION_INT8=1`.
+Force the optimized FP16 path (client p50 122.5 ms, peak RSS ~1.80 GB, replay 0.0385 px) with
+`DEXTER_FP16=1`; see `.research/PHASE2_5_RESULTS.md` for the full ablation and gate report.
 
 Verification:
 - `python3 scripts/check_parity.py --binary build/dexter_parity`

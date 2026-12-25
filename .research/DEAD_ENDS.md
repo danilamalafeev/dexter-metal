@@ -32,3 +32,13 @@
 - **B=2..4 multi-client batching** — not pursued: single occupant/30 Hz single-outstanding-request
   protocol, stateless fires, M=1117 GEMMs already large; batching would increase latency for most
   clients.
+
+## Phase 2.5 update (supersedes the naive-W8A8 dead end)
+- **Naive per-row W8A8 (unrotated) remains gated out** (replay 16.25 px, 6/8), but the dead end was
+  resolved by **FWHT B=256 rotated hybrid W8A8** (`p25_w8a8_parity`): language MLP + FullAttn
+  q_proj INT8 with FP16 GDN/k/v/o, vision all blocks+merger INT8 with FP16 patch_embed.
+  Hidden drift 0.117 → 0.036, golden 19/19 max 0.6375 px, replay 8/8 max 0.2294 px, client
+  p50/p95 87.01/94.95 ms, 500-step peak RSS 1528 MB. Promoted to default (DEXTER_FP16=1 fallback).
+- **FP16 RSS anomaly fixed** (`p25_rss_fix`): 3430.6 → 1806 MB by releasing per-tensor source mmap
+  pages while staging Metal buffers and unmapping weights.bin after init (heads copied to heap);
+  FP16 fallback now 122.47/123.01 ms, 1800.9 MB peak, replay 0.0385 px.
