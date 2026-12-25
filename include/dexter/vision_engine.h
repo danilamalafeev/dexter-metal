@@ -39,6 +39,29 @@ class VisionEngine {
   bool encode_into(void* cb, int slot, const uint16_t* patches, int gh, int gw, std::string* err);
   const void* tokens_buffer(int slot) const;
 
+  // Phase 3b: packed frame+fovea pair recorded into a caller-owned command
+  // buffer `cb` (single CB, no commit/wait). Same math/layout as encode_pair:
+  // linear ops run over concatenated rows with segmented RoPE/attention.
+  // Device output contract after the command buffer completes:
+  //   pair_tokens_buffer()        -> id<MTLBuffer>, fp16 tokens [M1+M2, 1024]
+  //                                  packed: frame rows 0..M1-1, fovea rows
+  //                                  M1..M1+M2-1 (also == tokens_buffer(0)).
+  //   pair_fovea_tokens_buffer()  -> id<MTLBuffer>, fp16 fovea tokens
+  //                                  [M2, 1024] at offset 0 (== tokens_buffer(1)),
+  //                                  copied inside the same CB after the compute
+  //                                  encoder, so existing offset-0 bindings of
+  //                                  encode_backbone_into work unchanged.
+  // Existing encode_backbone_into binds frame/fovea device buffers as
+  // id<MTLBuffer> at offset 0, so pipeline_runner can simply replace its two
+  // encode_into calls with one encode_pair_into and keep using
+  // tokens_buffer(0)/tokens_buffer(1) (or pair_*_tokens_buffer()).
+  bool encode_pair_into(void* cb, const uint16_t* p1, int gh1, int gw1,
+                        const uint16_t* p2, int gh2, int gw2, std::string* err);
+  const void* pair_tokens_buffer() const;
+  const void* pair_fovea_tokens_buffer() const;
+  int pair_frame_tokens() const;
+  int pair_fovea_tokens() const;
+
  private:
   struct Impl;
   Impl* impl_ = nullptr;

@@ -993,8 +993,12 @@ struct VisionEngine::Impl {
     return true;
   }
 
+  int last_pair_frame_tokens_ = 0;
+  int last_pair_fovea_tokens_ = 0;
+
   bool encode_impl(int nseg, SegInfo* segs, std::vector<float>** outs, std::string* err,
-                   id<MTLCommandBuffer> ext_cb = nil, int slot = 0, bool wait = true) {
+                   id<MTLCommandBuffer> ext_cb = nil, int slot = 0, bool wait = true,
+                   bool pair_copy_fovea = false) {
     int row_base[2] = {0, 0};
     int mrow_base[2] = {0, 0};
     int Ntot = 0, Nptot = 0, Mtot = 0;
@@ -1019,8 +1023,10 @@ struct VisionEngine::Impl {
       if (err) *err = "patch count exceeds preallocated buffers";
       return false;
     }
-    id<MTLBuffer> patches_slot = (slot != 0 && patches_buf2) ? patches_buf2 : patches_buf;
-    id<MTLBuffer> tokens_slot = (slot != 0 && tokens_buf2) ? tokens_buf2 : tokens_buf;
+    id<MTLBuffer> patches_slot =
+        (pair_copy_fovea || slot == 0 || !patches_buf2) ? patches_buf : patches_buf2;
+    id<MTLBuffer> tokens_slot =
+        (pair_copy_fovea || slot == 0 || !tokens_buf2) ? tokens_buf : tokens_buf2;
 
     for (int i = 0; i < nseg; ++i) {
       std::memcpy(static_cast<uint8_t*>(patches_slot.contents) +
@@ -1520,6 +1526,22 @@ struct VisionEngine::Impl {
     }
 
     [enc endEncoding];
+    if (pair_copy_fovea) {
+      if (nseg < 2 || !ext_cb) {
+        if (err) *err = "encode_pair_into internal: requires ext_cb and 2 segments";
+        return false;
+      }
+      const size_t row_bytes = size_t(kOutHidden) * sizeof(uint16_t);
+      const size_t fovea_bytes = size_t(segs[1].M) * row_bytes;
+      const size_t src_off = size_t(mrow_base[1]) * row_bytes;
+      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+      [blit copyFromBuffer:tokens_buf
+              sourceOffset:src_off
+                  toBuffer:tokens_buf2
+         destinationOffset:0
+                      size:fovea_bytes];
+      [blit endEncoding];
+    }
     if (!wait || ext_cb) return true;
     [cb commit];
     [cb waitUntilCompleted];
@@ -1700,6 +1722,54 @@ const void* VisionEngine::tokens_buffer(int slot) const {
   if (!impl_ || !impl_->tokens_buf) return nullptr;
   id<MTLBuffer> b = (slot != 0 && impl_->tokens_buf2) ? impl_->tokens_buf2 : impl_->tokens_buf;
   return (__bridge const void*)b;
+}
+
+bool VisionEngine::encode_pair_into(void* cb, const uint16_t* p1, int gh1, int gw1,
+                                    const uint16_t* p2, int gh2, int gw2, std::string* err) {
+  if (!impl_) {
+    if (err) *err = "VisionEngine not initialized";
+    return false;
+  }
+  if (!cb) {
+    if (err) *err = "VisionEngine::encode_pair_into: null command buffer";
+    return false;
+  }
+  if (impl_->debug_blocks_) {
+    if (err) *err = "VisionEngine::encode_pair_into: incompatible with DEXTER_DEBUG_BLOCKS";
+    return false;
+  }
+  const int n1 = gh1 > 0 && gw1 > 0 ? gh1 * gw1 : 0;
+  const int n2 = gh2 > 0 && gw2 > 0 ? gh2 * gw2 : 0;
+  const int np1 = (n1 + 127) / 128 * 128;
+  const int np2 = (n2 + 127) / 128 * 128;
+  const int m1 = n1 / 4;
+  const int m2 = n2 / 4;
+  const int mp = ((m1 + m2) + 127) / 128 * 128;
+  if (n1 <= 0 || n2 <= 0 || (gh1 & 1) || (gw1 & 1) || (gh2 & 1) || (gw2 & 1) ||
+      n1 + n2 > kMaxNP || np1 + np2 > kMaxNP || m1 + m2 > kMaxMP || mp > kMaxMP) {
+    if (err) *err = "VisionEngine::encode_pair_into: patch grid out of range";
+    return false;
+  }
+  Impl::SegInfo segs[2];
+  segs[0].patches = p1;
+  segs[0].gh = gh1;
+  segs[0].gw = gw1;
+  segs[1].patches = p2;
+  segs[1].gh = gh2;
+  segs[1].gw = gw2;
+  impl_->last_pair_frame_tokens_ = m1;
+  impl_->last_pair_fovea_tokens_ = m2;
+  id<MTLCommandBuffer> cmd_buffer = (__bridge id<MTLCommandBuffer>)cb;
+  return impl_->encode_impl(2, segs, nullptr, err, cmd_buffer, 0, false, true);
+}
+
+const void* VisionEngine::pair_tokens_buffer() const { return tokens_buffer(0); }
+const void* VisionEngine::pair_fovea_tokens_buffer() const { return tokens_buffer(1); }
+int VisionEngine::pair_frame_tokens() const {
+  return impl_ ? impl_->last_pair_frame_tokens_ : 0;
+}
+int VisionEngine::pair_fovea_tokens() const {
+  return impl_ ? impl_->last_pair_fovea_tokens_ : 0;
 }
 
 }  // namespace dexter
