@@ -523,6 +523,7 @@ struct Impl {
   OwnWeights weights;
   OwnI8Weights i8w;
   bool int8_enabled = false;
+  int gdn_gates_variant = 1;
   int int8_rotation_b = 0;
   SkipSpec skip;
   id<MTLDevice> dev = nil;
@@ -538,6 +539,7 @@ struct Impl {
   id<MTLComputePipelineState> pso_swiglu_q = nil;
   id<MTLComputePipelineState> pso_flash_mpp = nil;
   id<MTLComputePipelineState> pso_conv_v2 = nil;
+  id<MTLComputePipelineState> pso_conv_l2 = nil;
   id<MTLComputePipelineState> pso_l2_scale = nil;
   id<MTLComputePipelineState> pso_rmsnorm_add_q = nil;
   id<MTLComputePipelineState> pso_embed = nil;
@@ -545,6 +547,7 @@ struct Impl {
   id<MTLComputePipelineState> pso_final_norm = nil;
   id<MTLComputePipelineState> pso_conv = nil;
   id<MTLComputePipelineState> pso_gates = nil;
+  id<MTLComputePipelineState> pso_gates4 = nil;
   id<MTLComputePipelineState> pso_l2 = nil;
   id<MTLComputePipelineState> pso_delta = nil;
   id<MTLComputePipelineState> pso_delta_fast = nil;
@@ -665,6 +668,7 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
   if (!(pso_swiglu_q = make_pso("swiglu_f16_q", err))) return false;
   if (!(pso_flash_mpp = make_pso("attn_flash_mpp", err))) return false;
   if (!(pso_conv_v2 = make_pso("gdn_conv_silu_v2", err))) return false;
+  if (!(pso_conv_l2 = make_pso("gdn_conv_silu_l2", err))) return false;
   if (!(pso_l2_scale = make_pso("gdn_qk_l2_scale", err))) return false;
   if (!(pso_rmsnorm_add_q = make_pso("rmsnorm_centred_f16_add_q", err))) return false;
   if (!(pso_embed = make_pso("embed_gather", err))) return false;
@@ -672,6 +676,7 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
   if (!(pso_final_norm = make_pso("final_norm_centred_f32", err))) return false;
   if (!(pso_conv = make_pso("gdn_conv_silu", err))) return false;
   if (!(pso_gates = make_pso("gdn_gates", err))) return false;
+  if (!(pso_gates4 = make_pso("gdn_gates4", err))) return false;
   if (!(pso_l2 = make_pso("gdn_qk_l2", err))) return false;
   if (!(pso_delta = make_pso("gdn_delta", err))) return false;
   if (!(pso_delta_fast = make_pso("gdn_delta_fast", err))) return false;
@@ -701,6 +706,7 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
     if (const char* p = std::getenv("DEXTER_DEBUG_ACT_DUMP")) debug_act_dump_path = p;
   }
 
+  { const char* v = std::getenv("DEXTER_GDN_GATES_VARIANT"); if (v && *v) gdn_gates_variant = std::atoi(v); }
   // W8A8/HYBRID INT8 sidecar configuration:
   //   DEXTER_FP16=1         force the FP16 path (overrides everything below)
   //   DEXTER_LANG_INT8=0|1  explicit override; default is auto-enable when a
@@ -759,12 +765,17 @@ bool Impl::init(const std::string& weights_path, std::string* err) {
   }
   const char* e_skip = std::getenv("DEXTER_LANG_INT8_SKIP");
   if (!e_skip || !*e_skip) e_skip = std::getenv("DEXTER_LANG_INT8_KEEP_FP16");
-  // FWHT parity scheme: hybrid default keeps GDN + FullAttn k/v/o linears
-  // FP16 and runs the 24 MLP pairs (gate/up/down) + FullAttn q_proj in rotated
-  // INT8. Legacy unrotated sidecars keep the old parity-verified default
+  // FWHT parity scheme: hybrid default runs the 24 MLP pairs (gate/up/down),
+  // FullAttn q_proj and GDN in_proj_qkv/in_proj_z/out_proj in rotated INT8,
+  // except GDN layer 1 in_proj_qkv/out_proj and FullAttn k/v/o which stay FP16
+  // (parity-safe subset verified on all 19 golden fixtures + WS replay; adding
+  // FullAttn k/v/o or any other GDN layer flips drag_slider_f001).
+  // Legacy unrotated sidecars keep the old parity-verified default
   // (layer0.in_proj_z FP16).
   if (!e_skip || !*e_skip)
-    e_skip = (int8_rotation_b > 0) ? "gdn,k_proj,v_proj,o_proj" : "layer0.in_proj_z";
+    e_skip = (int8_rotation_b > 0)
+                 ? "k_proj,v_proj,o_proj,layer1.in_proj_qkv,layer1.out_proj"
+                 : "layer0.in_proj_z";
   skip = SkipSpec::parse(e_skip);
 
   // Backbone top-level tensors.
@@ -1301,6 +1312,23 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
     [enc setBytes:&np length:sizeof(np) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
   };
+  auto enc_rmsnorm_add_fwht_q = [&](int rows, id<MTLBuffer> resid, id<MTLBuffer> wb) {
+    struct NormParams {
+      int rows, dim, in_stride, out_stride, in_offset, out_offset;
+      float eps;
+      int pad0;
+    } np{rows, kHidden, kHidden, kHidden, 0, 0, 1e-6f, 1};
+    [enc setComputePipelineState:pso_rmsnorm_add_fwht_q];
+    [enc setBuffer:s.x offset:0 atIndex:0];
+    [enc setBuffer:resid offset:0 atIndex:1];
+    [enc setBuffer:wb offset:0 atIndex:2];
+    [enc setBuffer:s.h_norm_q offset:0 atIndex:3];
+    [enc setBuffer:s.x_scale_norm offset:0 atIndex:4];
+    [enc setBytes:&np length:sizeof(np) atIndex:5];
+    [enc setBuffer:s.h_norm offset:0 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  };
   auto enc_dbg_stats = [&](int layer, int slot, id<MTLBuffer> src, int dim) {
     if (!debug_layers) return;
     struct DebugStatsParams { int rows; int dim; } sp{T, dim};
@@ -1357,24 +1385,30 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
     if (!L.full_attn) {
       // GatedDeltaNet layer
       const bool need_in_q = L.i8_in_qkv_w.enabled || L.i8_in_z_w.enabled;
-      if (need_in_q) {
-        if (int8_enabled && i > 0 && !debug_layers)
-          enc_rmsnorm_add_q(T, s.mlp_out, L.in_norm, 1);
-        else
-          enc_rmsnorm_q(s.x, L.in_norm, s.h_norm, s.h_norm_q, s.x_scale_norm, T, 1);
-      } else
-        enc_rmsnorm(enc, s.x, L.in_norm, s.h_norm, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f, false);
-      enc_dbg_stats(i, 0, s.h_norm, kHidden);
-      enc_dbg_act(i, 0, s.h_norm);
-      if (int8_rotation_b == 256 && need_in_q)
-        enc_fwht_q(s.h_norm, s.h_norm_q, s.x_scale_norm, kHidden);
+      const bool fused_in_fwht =
+          int8_rotation_b == 256 && need_in_q && int8_enabled && i > 0 && !debug_layers;
+      if (fused_in_fwht) {
+        enc_rmsnorm_add_fwht_q(T, s.mlp_out, L.in_norm);
+      } else {
+        if (need_in_q) {
+          if (int8_enabled && i > 0 && !debug_layers)
+            enc_rmsnorm_add_q(T, s.mlp_out, L.in_norm, 1);
+          else
+            enc_rmsnorm_q(s.x, L.in_norm, s.h_norm, s.h_norm_q, s.x_scale_norm, T, 1);
+        } else
+          enc_rmsnorm(enc, s.x, L.in_norm, s.h_norm, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f, false);
+        enc_dbg_stats(i, 0, s.h_norm, kHidden);
+        enc_dbg_act(i, 0, s.h_norm);
+        if (int8_rotation_b == 256 && need_in_q)
+          enc_fwht_q(s.h_norm, s.h_norm_q, s.x_scale_norm, kHidden);
+      }
       enc_gemm_auto(enc, s.h_norm, s.h_norm_q, s.x_scale_norm, L.in_qkv_w, L.i8_in_qkv_w, s.mixed, T,
                     kGdnQkv, kHidden);
       enc_gemm_auto(enc, s.h_norm, s.h_norm_q, s.x_scale_norm, L.in_z_w, L.i8_in_z_w, s.z, T, 2048,
                     kHidden);
       {
         struct GdnGateParams { int T; } gp{T};
-        [enc setComputePipelineState:pso_gates];
+        [enc setComputePipelineState:(gdn_gates_variant == 1) ? pso_gates4 : pso_gates];
         [enc setBuffer:s.h_norm offset:0 atIndex:0];
         [enc setBuffer:L.in_b_w offset:0 atIndex:1];
         [enc setBuffer:L.in_a_w offset:0 atIndex:2];
@@ -1383,19 +1417,25 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
         [enc setBuffer:s.beta offset:0 atIndex:5];
         [enc setBuffer:s.decay offset:0 atIndex:6];
         [enc setBytes:&gp length:sizeof(gp) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        if (gdn_gates_variant == 1)
+          [enc dispatchThreadgroups:MTLSizeMake((T + 3) / 4, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        else
+          [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
       }
       {
         struct ConvParams { int T, C; } cp{T, kGdnQkv};
         if (int8_enabled) {
-          [enc setComputePipelineState:pso_conv_v2];
+          [enc setComputePipelineState:pso_conv_l2];
           [enc setBuffer:s.mixed offset:0 atIndex:0];
           [enc setBuffer:L.conv_w offset:0 atIndex:1];
           [enc setBuffer:s.conv_qk offset:0 atIndex:2];
           [enc setBuffer:s.conv_v offset:0 atIndex:3];
           [enc setBytes:&cp length:sizeof(cp) atIndex:4];
-          [enc dispatchThreadgroups:MTLSizeMake(kGdnQkv / 256, (T + 15) / 16, 1)
-              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          [enc setBuffer:s.qk_scale offset:0 atIndex:5];
+          [enc dispatchThreadgroups:MTLSizeMake(48, (T + 15) / 16, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         } else {
           [enc setComputePipelineState:pso_conv];
           [enc setBuffer:s.mixed offset:0 atIndex:0];
@@ -1404,23 +1444,14 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
           [enc setBuffer:s.conv_v offset:0 atIndex:3];
           [enc setBytes:&cp length:sizeof(cp) atIndex:4];
           [enc dispatchThreadgroups:MTLSizeMake(kGdnQkv / 256, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        }
-      }
-      {
-        struct L2Params { int T; } lp{T};
-        if (int8_enabled) {
-          [enc setComputePipelineState:pso_l2_scale];
-          [enc setBuffer:s.conv_qk offset:0 atIndex:0];
-          [enc setBuffer:s.qk_scale offset:0 atIndex:1];
-          [enc setBytes:&lp length:sizeof(lp) atIndex:2];
-        } else {
+          struct L2Params { int T; } lp{T};
           [enc setComputePipelineState:pso_l2];
           [enc setBuffer:s.conv_qk offset:0 atIndex:0];
           [enc setBuffer:s.qf offset:0 atIndex:1];
           [enc setBuffer:s.kf offset:0 atIndex:2];
           [enc setBytes:&lp length:sizeof(lp) atIndex:3];
+          [enc dispatchThreadgroups:MTLSizeMake(T, 32, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         }
-        [enc dispatchThreadgroups:MTLSizeMake(T, 32, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
       }
       {
         struct GdnDeltaParams { int T; } dp{T};
@@ -1483,17 +1514,23 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
                       int8_rotation_b == 0)
                          ? 0
                          : 1;
-      if (need_in_q) {
-        if (int8_enabled && i > 0 && !debug_layers)
-          enc_rmsnorm_add_q(T, s.mlp_out, L.in_norm, wf);
-        else
-          enc_rmsnorm_q(s.x, L.in_norm, s.h_norm, s.h_norm_q, s.x_scale_norm, T, wf);
-      } else
-        enc_rmsnorm(enc, s.x, L.in_norm, s.h_norm, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f, false);
-      enc_dbg_stats(i, 0, s.h_norm, kHidden);
-      enc_dbg_act(i, 0, s.h_norm);
-      if (int8_rotation_b == 256 && need_in_q)
-        enc_fwht_q(s.h_norm, s.h_norm_q, s.x_scale_norm, kHidden);
+      const bool fused_in_fwht =
+          int8_rotation_b == 256 && need_in_q && int8_enabled && i > 0 && !debug_layers;
+      if (fused_in_fwht) {
+        enc_rmsnorm_add_fwht_q(T, s.mlp_out, L.in_norm);
+      } else {
+        if (need_in_q) {
+          if (int8_enabled && i > 0 && !debug_layers)
+            enc_rmsnorm_add_q(T, s.mlp_out, L.in_norm, wf);
+          else
+            enc_rmsnorm_q(s.x, L.in_norm, s.h_norm, s.h_norm_q, s.x_scale_norm, T, wf);
+        } else
+          enc_rmsnorm(enc, s.x, L.in_norm, s.h_norm, T, kHidden, kHidden, kHidden, 0, 0, 1e-6f, false);
+        enc_dbg_stats(i, 0, s.h_norm, kHidden);
+        enc_dbg_act(i, 0, s.h_norm);
+        if (int8_rotation_b == 256 && need_in_q)
+          enc_fwht_q(s.h_norm, s.h_norm_q, s.x_scale_norm, kHidden);
+      }
       enc_gemm_auto(enc, s.h_norm, s.h_norm_q, s.x_scale_norm, L.q_w, L.i8_q_w, s.qg, T, 4096,
                     kHidden);
       enc_gemm_auto(enc, s.h_norm, s.h_norm_q, s.x_scale_norm, L.k_w, L.i8_k_w, s.kproj, T, 512,
@@ -1591,6 +1628,7 @@ bool Impl::run_backbone_impl(const TextInputs& in, std::vector<float>* hidden, S
       [enc setBuffer:s.h_norm_q offset:0 atIndex:3];
       [enc setBuffer:s.x_scale_norm offset:0 atIndex:4];
       [enc setBytes:&np length:sizeof(np) atIndex:5];
+      [enc setBuffer:s.h_norm offset:0 atIndex:6];
       [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     } else {
